@@ -1,0 +1,11 @@
+# Link the C runtime statically: the program then starts on a clean Windows without the
+# Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Use the registry mirror that already has the crates cached on this machine.
+[source.crates-io]
+replace-with = "rsproxy"
+
+[source.rsproxy]
+registry = "sparse+https://rsproxy.cn/index/"

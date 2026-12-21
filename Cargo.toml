@@ -1,0 +1,43 @@
+[package]
+name = "battery"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Battery levels of Razer wireless mice on the Windows taskbar"
+default-run = "Battery"
+
+[lib]
+name = "battery"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Battery"
+path = "src/main.rs"
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Devices_HumanInterfaceDevice",
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_UI_HiDpi",
+  "Win32_Graphics_Gdi",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+# Keep worker panics catchable so the tray process can recover; release size grows slightly.
+panic = "unwind"
+strip = true
+
+[build-dependencies]
+embed-resource = "3.0.12"
