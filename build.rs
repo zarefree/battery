@@ -1,48 +1,24 @@
 // Build-time resources: application icon, Windows manifest and version information.
 use std::path::{Path, PathBuf};
 
-/// Kept in the build script so the source tree only needs the icon asset. The manifest requests
-/// administrator privileges on release builds (so Explorer shows the UAC shield and double-clicking
-/// prompts for UAC), and is required for the layered notification card, per-monitor DPI and the
-/// modern heap. Debug builds use `asInvoker` so `cargo test` can launch the test harness without
-/// elevation; `BATTERY_NO_ADMIN=1` provides the same escape hatch for release preview builds.
-const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Battery" version="1.0.0.0"/>
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <!-- Release builds request elevation up front: Explorer shows the UAC shield on the exe
-             icon, double-clicking prompts for UAC, and HID/task-scheduler access works. -->
-        <requestedExecutionLevel level="__EXECUTION_LEVEL__" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <!-- Windows 10/11: required for the layered notification card. -->
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-      <!-- Windows' newer memory allocator: about 0.4 MB less resident for this program (measured). -->
-      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
-    </windowsSettings>
-  </application>
-</assembly>
-"#;
-
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    embed(&root.join("assets/battery.ico"), "Battery");
+    embed(
+        &root.join("assets/battery.ico"),
+        &root.join("assets/battery.exe.manifest"),
+        "Battery",
+    );
 }
 
 /// Writes a .rc file with the application icon, manifest and version information, then links it
 /// into the executable. Paths are absolute so rc.exe finds them from any directory.
-fn embed(icon: &Path, description: &str) {
+///
+/// The manifest template lives in `assets/battery.exe.manifest`. It requests administrator
+/// privileges on release builds (so Explorer shows the UAC shield and double-clicking prompts for
+/// UAC), and is required for the layered notification card, per-monitor DPI and the modern heap.
+/// Debug builds use `asInvoker` so `cargo test` can launch the test harness without elevation;
+/// `BATTERY_NO_ADMIN=1` provides the same escape hatch for release preview builds.
+fn embed(icon: &Path, manifest_template: &Path, description: &str) {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let manifest = out.join("app.manifest");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
@@ -56,19 +32,19 @@ fn embed(icon: &Path, description: &str) {
     } else {
         "asInvoker"
     };
+    let template = std::fs::read_to_string(manifest_template)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", manifest_template.display()));
     std::fs::write(
         &manifest,
-        MANIFEST
+        template
             .replace("__EXECUTION_LEVEL__", execution_level)
-            .replace(
-                "version=\"1.0.0.0\"",
-                &format!("version=\"{assembly_version}\""),
-            ),
+            .replace("__ASSEMBLY_VERSION__", &assembly_version),
     )
     .unwrap();
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed={}", manifest_template.display());
 
     let comma = nums.join(",");
     let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
