@@ -247,7 +247,7 @@ impl CardLayout {
         let btn_h = px(28.0);
         let btn_y = px(68.0);
         Self {
-            w: px(320.0),
+            w: px(300.0),
             h: btn_y + btn_h + pad,
             pad,
             name_y: pad,
@@ -258,7 +258,7 @@ impl CardLayout {
             line_y: px(58.0),
             btn_y,
             btn_h,
-            btn_gap: px(8.0),
+            btn_gap: px(9.0),
             btn_radius: px(6.0),
             radius: px(8.0),
         }
