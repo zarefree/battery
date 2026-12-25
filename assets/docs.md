@@ -10,7 +10,7 @@
 
 ## 功能边界与用户可见行为
 
-- 托盘只显示一个图标，代表当前主雷蛇鼠标；图标为带柔和亮部的圆角鼠标轮廓，颜色随电量变化；没有悬停提示。
+- 托盘只显示一个图标，代表当前主雷蛇鼠标；图标为带柔和亮部的圆角鼠标轮廓，颜色随电量变化；悬停时显示 Explorer 标准系统 tooltip **`Battery`**（不随设备品牌变化，程序不自绘气泡）。图标注册时 `szTip` 固定为 `Battery`，同时作为无障碍（UIA）名称。
 - 左键单击托盘图标打开一张不抢焦点的小卡片，显示：
   - 绿色/灰色连接圆点
   - 设备名称
@@ -30,9 +30,9 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/main.rs` | 程序入口、`App` 状态机、托盘图标绘制与对账、电量卡片渲染/布局/交互、轮询与自启的 UI 线程调度、窗口过程、消息循环及 35 个单元测试 |
+| `src/main.rs` | 程序入口、`App` 状态机、托盘图标绘制与对账（启用 Explorer 标准 `Battery` tooltip：`NOTIFYICON_VERSION_4` + `NIF_TIP | NIF_SHOWTIP`）、电量卡片渲染/布局/交互、轮询与自启的 UI 线程调度、窗口过程、消息循环及 41 个单元测试 |
 | `src/lib.rs` | 库入口（`battery`），导出 `device`、`platform`，并重导出 `DeviceStatus` 和 `logging` |
-| `src/device.rs` | 设备模型、HID 缓存、缺失设备判定；内联 `mod hid`（Win32 HID 枚举与 feature report）和 `mod razer`（雷蛇协议、TID 缓存、鼠标过滤）；25 个单元测试 |
+| `src/device.rs` | 设备模型、HID 缓存、缺失设备判定、鼠标品牌提取与回退；内联 `mod hid`（Win32 HID 枚举与 feature report）和 `mod razer`（雷蛇协议、TID 缓存、鼠标过滤）；27 个单元测试 |
 | `src/platform.rs` | 内联 `mod logging`（文件日志）、`mod util`、`mod autostart`（任务计划程序）、`mod ui`（颜色、异步轮询、exe 路径与自启辅助）、`mod window_results`（窗口消息票据结果投递）；12 个单元测试 |
 | `build.rs` | 读取图标和 manifest 模板，生成 `.rc` 并嵌入图标、清单和版本资源；两个资源改动都会触发重新构建 |
 | `.cargo/config.toml` | MSVC 目标静态链接 CRT（`+crt-static`，不依赖 VCRUNTIME140.dll）；crates.io 使用 `rsproxy` 镜像 |
@@ -53,8 +53,9 @@
 - 注册两个窗口类：隐藏主窗口 `Battery.Tray.Main` 和卡片窗口 `Battery.Tray.Card`。
   - 主窗口：`WS_POPUP | WS_EX_TOOLWINDOW`，不可见、不进任务栏和 Alt+Tab，负责接收托盘回调、设备/电源广播、定时器与后台结果消息。
   - 卡片窗口：`WS_POPUP | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，初始 1×1，不抢焦点、不激活。
+  - 不创建悬停提示窗口；没有 `Battery.Tray.Tooltip` 窗口类。
 - 启动顺序：`window_results::open(main)` → 启动一次自启状态后台查询 → 注册 `TaskbarCreated` 广播 → 调用 `ChangeWindowMessageFilterEx` 放行 `WM_TRAY` 和 `TaskbarCreated` → 注册 HID 设备通知（`RegisterDeviceNotificationW`，HID GUID）→ 设置 60 秒轮询定时器 → 先同步一次托盘（此时无设备，灰色图标）→ 启动首次 `rescan=true` 设备轮询 → 进入消息循环。
-- **UIPI 注意点**：release 以管理员权限运行，而 Explorer 是中等完整性进程；不放行 `WM_TRAY` 和 `TaskbarCreated` 会导致提权后的窗口收不到托盘点击和 Explorer 重启广播。`WM_TRAY` 使用传统回调（`lParam` 为鼠标消息），只处理 `WM_LBUTTONUP` 来开关卡片；没有右键菜单、没有悬停提示，也没有调用 `NIM_SETVERSION`。
+- **UIPI 注意点**：release 以管理员权限运行，而 Explorer 是中等完整性进程；不放行 `WM_TRAY` 和 `TaskbarCreated` 会导致提权后的窗口收不到托盘点击和 Explorer 重启广播。托盘图标使用 `NOTIFYICON_VERSION_4`（见下文“托盘悬停提示”）：`WM_TRAY` 在 `LOWORD(lParam)` 中报告事件，只处理 `WM_LBUTTONUP`（开关卡片）；`NIN_POPUPOPEN` / `NIN_POPUPCLOSE` 等悬停事件直接忽略（标准 tooltip 由 Explorer 绘制）；没有右键菜单。
 - 消息循环使用 `GetMessageW`：返回 0 正常退出，返回 -1 视为队列错误，记录日志并以失败退出，避免满 CPU 空转。
 - **重入保护**：`App` 放在线程局部 `RefCell<Option<App>>` 中，窗口过程通过 `with_app` 借用。Win32 嵌套调用可能让消息在借用期间重入：
   - `main_proc` 对状态类消息（后台结果、托盘点击、定时器、关闭，以及设备/电源/显示/设置广播和 `TaskbarCreated`）调用 `deferred_main_lparam` 后重新 `PostMessage`；携带指针的广播重投时 `lParam` 清零，因为处理逻辑只用 `wParam`。
@@ -65,7 +66,7 @@
 
 ### 设备状态与主设备选择
 
-- `DeviceStatus` 字段：`key`（跨轮询稳定标识）、`name`、`percent`（0..=100，未知为 -1）、`connected`、`grace_sec`、`hw: Option<(vid, pid)>`（读取所经过的接收器/线缆 USB 产品）。
+- `DeviceStatus` 字段：`key`（跨轮询稳定标识）、`name`、`brand`（HID 厂商字符串，供托盘图标无障碍名称使用；空时由 `mouse_brand` 或托盘回退）、`percent`（0..=100，未知为 -1）、`connected`、`grace_sec`、`hw: Option<(vid, pid)>`（读取所经过的接收器/线缆 USB 产品）。
 - 雷蛇设备的 `key` 为 `razer:<PID 四位十六进制>`，`grace_sec=120`。
 - `App` 维护 `devices: BTreeMap<key, Tracked>`、发现顺序 `order` 和当前 `active`：
   - `refresh_active()` 只有在当前 `active` 已从 `devices` 删除时才清空；清空后取 `order.first()`。
@@ -73,7 +74,7 @@
   - 所有检测到的雷蛇产品仍会被轮询并记录，只是界面始终显示 `active` 对应的一只。
 - 无任何设备时，托盘点击只记录日志、不弹卡片；卡片无法打开。
 - 卡片打开期间若其设备条目被删除（硬件移除），`on_result` 会主动隐藏卡片。
-- `PollContext` 用 `claimed: BTreeSet<(vid, pid)>` 保证每个产品只由一个驱动处理；`publish_device` 按设备名去重（同一设备的线缆和接收器可能同时出现）：已存在断开的占位条目而新读数连接时，只更新 `connected` 和 `percent`，保留先出现的设备身份；随后 `claim(vid,pid)`。
+- `PollContext` 用 `claimed: BTreeSet<(vid, pid)>` 保证每个产品只由一个驱动处理；`publish_device` 按设备名去重（同一设备的线缆和接收器可能同时出现）：已存在断开的占位条目而新读数连接时，更新 `connected`、`percent`，并在在线条目的 `brand` 非空时一并更新 `brand`，保留先出现的设备身份；随后 `claim(vid,pid)`。
 
 ### HID 枚举与缓存
 
@@ -88,7 +89,8 @@
   - 路径列表拿不到或枚举失败：保留旧缓存并标记 `stale=true`，下次重试；空路径列表 + 空集合是确认设备真的不存在，会清空缓存。
   - 非空路径列表却得到空/部分集合视为瞬时失败：仍存在但这次没枚举到的旧集合会被复用以避免设备闪没，同时标记 `stale=true` 让下次快速重试；存在未解析到的雷蛇路径但无旧集合可复用时也标 `stale=true`。
   - 枚举时单个接口打开/属性/预解析数据/能力查询失败会跳过该集合（不缓存 `feature_len=0` 的坏条目），由上述部分枚举逻辑置 stale 并重试。
-- `HidColl` 保存路径、产品字符串、VID/PID、usage page/usage id、`FeatureReportByteLength`。打开 HID 接口使用 `CreateFileW` 的**零访问权限**（`dwDesiredAccess=0`，共享读写，`OPEN_EXISTING`），对 Windows 独占持有的鼠标/键盘也可用；枚举时顺便读取产品字符串后关闭句柄。
+- `HidColl` 保存路径、产品字符串、厂商字符串（`manufacturer`，即鼠标品牌）、VID/PID、usage page/usage id、`FeatureReportByteLength`。打开 HID 接口使用 `CreateFileW` 的**零访问权限**（`dwDesiredAccess=0`，共享读写，`OPEN_EXISTING`），对 Windows 独占持有的鼠标/键盘也可用；枚举时顺便通过 `HidD_GetProductString` / `HidD_GetManufacturerString` 读取产品字符串和厂商字符串后关闭句柄。
+- `mouse_brand(manufacturer, vid)`：优先使用 HID 厂商字符串（去除首尾空白）；为空或不可用时仅对雷蛇 VID `0x1532` 回退 `Razer`，其他 VID 返回空字符串。本机 Razer Viper V3 HyperSpeed 的 `HidD_GetManufacturerString` 返回精确的 `Razer`（产品字符串为 `Razer Viper V3 HyperSpeed`；PnP 节点上的 `Razer Inc` / `Microsoft` 不参与品牌判断）。
 - `HidDev::open_feature_only` 同样零访问打开；`get_feature`/`set_feature` 按 `feat_len` 分配缓冲区。`get_feature(report_id=0)` 把 `out[0]` 设为 report ID。
 
 ### 雷蛇 90 字节 feature report 协议
@@ -115,8 +117,8 @@
   2. 对 `ctx.products(0x1532)` 中每个未认领的 `(vid,pid)` 遍历其 `feat_len()==91` 集合。
   3. 用 `clean_name` 去掉常见后缀（` Dongle`、` (Wired)`、` (Wireless)`、` Wireless Receiver`、` Receiver`、` HyperSpeed Dongle`），空名回退 `Razer mouse`。
   4. `is_mouse` 过滤非鼠标设备：先排除已知键盘 PID 列表（16 个）和名称包含 `keyboard`/`blackwidow`/`huntsman`/`ornata`/`deathstalker`/`keypad` 的设备；若同 VID/PID 集合中存在 usage page `0x01` / usage `0x02`（鼠标）则接受；否则名称需包含 `mouse` 或已知系列名（`viper`、`deathadder`、`basilisk`、`naga`、`mamba`、`orochi`、`lancehead`、`abyssus`、`krait`、`cobra`、`harpoon`、`atheris`）。
-  5. 只打开通过过滤的集合，尝试 TID 和电量命令；成功则发布在线设备并更新 TID 缓存，记录读取日志；同一产品找到第一个在线读数后 `break`。
-  6. 若某产品所有集合都只返回 `Offline`，在尝试完所有集合后发布一个离线占位条目（`connected=false`、`percent=-1`、`grace_sec=120`）；若之后又找到在线集合，在线结果优先并清除离线占位。
+  5. 只打开通过过滤的集合，用集合的 `manufacturer` 经 `mouse_brand(&c.manufacturer, vid)` 得到 `brand`，尝试 TID 和电量命令；成功则发布带品牌的在线设备并更新 TID 缓存，记录读取日志；同一产品找到第一个在线读数后 `break`。
+  6. 若某产品所有集合都只返回 `Offline`，在尝试完所有集合后发布一个离线占位条目（`connected=false`、`percent=-1`、带 `brand`、`grace_sec=120`）；若之后又找到在线集合，在线结果优先并清除离线占位。
   7. 打开失败、协议失败、离线都会写日志，包含设备名、PID、TID 尝试列表和路径，便于排查接收器/鼠标状态。
 
 ### 设备缺失、休眠与硬件移除
@@ -145,7 +147,7 @@
 
 | 消息/定时器 | 值 | 作用 |
 | --- | --- | --- |
-| `WM_TRAY` | `WM_APP + 1` | 托盘回调（传统回调，`lParam` 为鼠标消息，仅 `WM_LBUTTONUP` 开关卡片） |
+| `WM_TRAY` | `WM_APP + 1` | 托盘回调（v4 事件在 `LOWORD(lParam)`：只处理 `WM_LBUTTONUP` 开关卡片；`NIN_POPUPOPEN` / `NIN_POPUPCLOSE` 等悬停事件被忽略，标准 `Battery` tooltip 由 Explorer 绘制） |
 | `WM_POLL_DONE` / `WM_AUTOSTART_DONE` / `WM_AUTOSTART_SET_DONE` | `WM_APP + 2/3/5` | worker 结果票据 |
 | `WM_DISMISS_CARD` | `WM_APP + 4` | 鼠标钩子请求关闭卡片 |
 | `TIMER_POLL` | 1 | 60 秒周期安全网：检查各看门狗并发起一次非强制 rescan 轮询（该定时器本身不 Kill） |
@@ -201,22 +203,29 @@
   常量：`ORANGE_LEVEL=15`、`PURPLE_LEVEL=30`、`GREEN_LEVEL=50`。卡片中连接圆点为 `rgb(46,125,50)`，断开圆点为 `rgb(128,128,128)`；卡片文字主色 `rgb(70,70,70)`、次要色 `rgb(96,96,96)`。
 - 托盘源尺寸：`tray_icon_size` 先根据托盘图标中心点取 DPI（`GetDpiForWindow(WindowFromPoint)`，回退 `GetDpiForMonitor`，再回退系统 DPI），取 `GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64)`；再经 `tray_render_size(icon_size) = (icon_size * 2).clamp(32, 128)` 得到 2 倍源尺寸（例如 16→32、20→40、24→48、32→64、96→128）。Explorer 自己会缩小到通知区域尺寸，2 倍源图用于溢出区拖拽放大预览不出现锯齿。
 - HICON 创建：`tray_icon_pixels` 生成 32 位 BGRA（alpha 在高 8 位）直通 alpha 像素，复制到 top-down 32bpp `CreateDIBSection`；`icon_mask_bits` 按 `alpha == 0` 生成 1bpp 单色掩码。**掩码行跨度必须按 WORD 对齐**：`stride = size.div_ceil(16) * 2` 字节，最左像素占字节高位 `0x80 >> (x % 8)`；不能按 DWORD 对齐，否则 40/48px（125%/150% DPI 常见尺寸）会逐行错位。`CreateIconIndirect` 后清理 DIB/掩码/DC；`delete_gdi_object` / `delete_gdi_dc` 先用 `GetObjectType` 确认句柄类型再删除，避免旧句柄或已删除句柄触发 GDI 异常。
-- `sync_tray_pass` 计算 `TrayKey { band, connected, size: render_size }`；仅当 `band`、连接状态或源尺寸变化时才重建图标，同档位内百分比 80%→79% 不会重建。当前没有设备时使用 `(-1, false)` 生成灰色图标，托盘图标始终存在。
+- `sync_tray_pass` 计算 `TrayKey { band, connected, size: render_size }`。仅当 `band`、连接状态或源尺寸变化时才重建图标，同档位内百分比 80%→79% 不会重建；设备品牌/名称不再参与托盘 key 与 `szTip`。当前没有设备时使用 `(-1, false)` 生成灰色图标，托盘图标始终存在。
 
 ### 托盘对账、失败回滚与生命周期
 
-- `NOTIFYICONDATAW`：`hWnd=main`、`uID=1`、`uFlags=NIF_MESSAGE | NIF_ICON`（不设 `NIF_TIP`，所以无悬停提示）、`uCallbackMessage=WM_TRAY`、`hIcon=tray_icon`。
-- `reconcile_tray(present, icon_changed, notify)` 决策：
-  1. `present && !icon_changed`：直接视作已接受，不调用 Shell，避免每分钟构造大结构体。
+- `NOTIFYICONDATAW`：`hWnd=main`、`uID=1`、`uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP`、`uCallbackMessage=WM_TRAY`、`hIcon=tray_icon`、`szTip=tip_field("Battery")`；`tip_field` 将 UTF-8 文本编码为 UTF-16，最多 127 个代码单元，其余补 0 并以 NUL 结尾（`NOTIFYICONDATAW::szTip` 容量 128）。`NIF_SHOWTIP` 启用 Explorer 标准悬停提示（显示 `Battery`），`NIF_TIP` 同时作为无障碍（UIA）图标名称；程序不自绘提示框。图标添加后会调用 `NIM_SETVERSION` 设置为 `NOTIFYICON_VERSION_4`（`set_tray_version`）。
+- `reconcile_tray(present, changed, notify)` 决策：
+  1. `present && !changed`：直接视作已接受，不调用 Shell，避免每分钟构造大结构体。
   2. 已存在且需要更新：先 `NIM_MODIFY`；成功即返回。
   3. 否则尝试 `NIM_ADD`；成功则标记 `readded=true`。
   4. 若 Add 失败，再尝试一次 `NIM_MODIFY`（`TaskbarCreated` 重放时旧图标可能仍注册，Modify 可恢复）；仍失败才保留 `present` 原值、标记未更新。
   - 目的：失败的 Modify 不代表图标真被移除（Explorer 可能正忙）；不能因 Add 失败就把 `tray_added` 永久锁为 false。
-- 图标句柄替换：先生成新 HICON；若 Shell 接受（Modify/Add）才销毁旧图标并取消重试计时。若 Shell 更新失败，则恢复旧图标、销毁新图标、恢复旧 `TrayKey`，不销毁可能仍被通知区域使用的句柄；即使 Shell 操作失败也不重建位图，重试只重试 Shell 调用。失败时按 `tray_retry_delay_ms(attempts) = (2000 << min(attempts,4)).min(30000)` 退避（2s、4s、8s、16s、30s 封顶），由 `TIMER_TRAY_RETRY` 调用 `sync_tray`；成功后记录 `tray icon update recovered after N retries` 并取消定时器。HICON 创建本身失败也走同一退避。
+- 图标句柄替换：当 `band` / `connected` / `size` 变化（或当前图标为空）时先生成新 HICON。若 Shell 接受（Modify/Add）才销毁旧图标、写入新 `TrayKey` 并取消重试计时。若 Shell 更新失败，则恢复旧图标、销毁新图标并保留旧 `TrayKey`，不销毁可能仍被通知区域使用的句柄；即使 Shell 操作失败也不重建位图，重试只重试 Shell 调用。失败时按 `tray_retry_delay_ms(attempts) = (2000 << min(attempts,4)).min(30000)` 退避（2s、4s、8s、16s、30s 封顶），由 `TIMER_TRAY_RETRY` 调用 `sync_tray`；成功后记录 `tray icon update recovered after N retries` 并取消定时器。HICON 创建本身失败也走同一退避。
 - 缓存托盘矩形 `tray_rect`：通过 `Shell_NotifyIconGetRect`（`NOTIFYICONIDENTIFIER { main, uID=1 }`）查询，有效矩形会设置 `tray_added=true`，可用作 Shell 仍持有该图标的证据；卡片打开时查询失败只记录警告。首次 Add 或重试 Add 成功会使矩形缓存失效，`sync_tray` 立刻查一次，若拿到矩形会再跑一轮 `sync_tray`，使图标按真实托盘所在显示器 DPI 刷新。
-- `TaskbarCreated` 广播：记录日志 → `tray_added=false`、清空 `tray_rect`、隐藏卡片 → `sync_tray()`；由于先 Modify 后 Add，即使在 DPI 变更后旧图标仍在也能恢复。
+- `TaskbarCreated` 广播：记录日志 → `tray_added=false`、清空 `tray_rect`、隐藏卡片 → `sync_tray()`；由于先 Modify 后 Add，即使在 DPI 变更后旧图标仍在也能恢复；重新 Add 后会再次调用 `NIM_SETVERSION`。
 - `WM_SETTINGCHANGE` / `WM_DISPLAYCHANGE`：调用 `on_layout_change()`：清空 `tray_rect` → `sync_tray()`（必要时按新 DPI 重建）→ 若卡片打开则 `reanchor_card()`。
 - `remove_tray()`：无论 `tray_added` 是否为真都发送 `NIM_DELETE`（避免瞬时失败或 `TaskbarCreated` 重放留下幽灵图标），销毁 HICON、清空 key/rect 并取消重试定时器。首次 Add 的图标位置、大小和 `TrayKey` 变化触发点见 `sync_tray`；日常轮询结果只在状态改变时重建图标。
+
+### 托盘悬停提示（Explorer 标准 `Battery` 提示）
+
+- **注册选项**：`tray_data` 设置 `NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP`；每次 `NIM_ADD` 后调用 `NIM_SETVERSION` 设置为 `NOTIFYICON_VERSION_4`。`szTip` 固定为 `Battery`（`tip_field(TRAY_NAME)`），`NIF_TIP` 作为无障碍（UIA）名称、`NIF_SHOWTIP` 启用 Explorer 标准悬停提示；不再随当前主鼠标品牌变化，也不再发送仅品牌变化的 `NIM_MODIFY`。
+- **行为**：鼠标停在托盘图标上时由 Explorer 绘制标准 XAML 提示气泡，内容为 `Battery`。Explorer 仍会发送 `NIN_POPUPOPEN`（0x406）/ `NIN_POPUPCLOSE`（0x407），但 `WM_TRAY` 只处理 `WM_LBUTTONUP`，直接忽略这些悬停事件。程序不创建 `Battery.Tray.Tooltip` 窗口类或分层提示窗口，也不自绘任何气泡。
+- **边界**：这是对 Battery 自己的托盘图标启用系统标准提示，不影响其他应用。`NIM_SETVERSION` 失败时记录 WARN。
+- **历史**：2026-12-25 曾先后实现并部署过自绘居中气泡（`Battery.Tray.Tooltip`、`show_tooltip`/`hide_tooltip`、`TooltipLayout` 与 `tooltip_origin`）以及禁用标准提示方案，随后按新需求整体移除/替换；相关历史验证记录保留在下方“单元测试与验证覆盖”。
 
 ## 电量卡片
 
@@ -367,7 +376,7 @@
   - `rotate`：先删 `Battery.log.old`（非 NotFound 错误 → 保持当前文件继续写，60 秒后再试）；关闭当前文件句柄（Windows 必须在关闭后才能改名）、把 `Battery.log` 重命名为 `Battery.log.old`（失败则重新打开原日志、恢复字节数并退避 60 秒）；重新打开新 `Battery.log`（失败则无句柄并退避 60 秒）。
   - 写入失败：关闭句柄、字节数归零、`retry_at = now + 60s`；退避期间日志行直接丢弃，到期后再尝试打开，避免每行都做文件系统操作。
   - 启动时的 `rotate_if_needed` 与运行期 `Logger::rotate` 是两套路径：前者只做启动前清理，后者负责实时轮转和恢复。常量 `RETRY_AFTER = 60s`。
-- 日志覆盖范围（README 与代码一致）：启动/退出与单实例、设备枚举与 HID 缓存命中/枚举失败/部分枚举、雷蛇 TID 发现与切换、电量读数、协议失败尝试列表、离线原因、设备新增/更新/移除/断开/休眠、轮询合并/重试/超时/看门狗、托盘图标创建/对账/失败重试、卡片操作与自启动画/钩子关闭、自启查询/创建/删除与看门狗、panic 位置。定位问题时通常先看 `Battery.log` 中 `Razer ...`、`device ...`、`tray ...`、`autostart ...` 和 `device poll ...` 前缀。
+- 日志覆盖范围（README 与代码一致）：启动/退出与单实例、设备枚举与 HID 缓存命中/枚举失败/部分枚举、雷蛇 TID 发现与切换、电量读数、协议失败尝试列表、离线原因、设备新增/更新/移除/断开/休眠、轮询合并/重试/超时/看门狗、托盘图标创建/对账/失败重试、卡片操作与自启动画/钩子安装与关闭、自启查询/创建/删除与看门狗、panic 位置。定位问题时通常先看 `Battery.log` 中 `Razer ...`、`device ...`、`tray ...`、`autostart ...` 和 `device poll ...` 前缀。
 
 ## 构建、资源与 manifest
 
@@ -421,12 +430,49 @@
 
 ## 单元测试与验证覆盖
 
-- 当前源码共 **72 个单元测试**（`cargo test -- --list` 可列出）：
-  - `src/device.rs` 25 个：缺失设备判定（硬件消失/休眠宽限/最小保持）、HID 缓存（枚举失败或空结果保留旧值、确认空清空、部分枚举复用、被更新枚举取代、旧可信结果回填、旧失败不写入）、接口路径解析、TID 缓存（命中优先、失败回退并更新、Offline 汇总、Unsupported 汇总、不同路径隔离、宽限过期、64 条上限淘汰）、鼠标/键盘识别过滤。
-  - `src/main.rs` 35 个：活动设备选择与推进、轮询合并与手动 rescan 保持、worker 启动失败恢复、看门狗释放与迟到结果丢弃、设备变化重试计数、自启查询/设置看门狗与过期结果、待处理自启点击、托盘对账分支与退避、档位阈值、2× 源尺寸、掩码 WORD 行跨度、卡片布局边距/居中 x/锚点冻结/光标回退锚点/DPI 缩放/文字墨迹中心、消息嵌套重入延迟与借用检测。
+- 当前源码共 **81 个单元测试**（`cargo test -- --list` 可列出）：
+  - `src/device.rs` 27 个：缺失设备判定（硬件消失/休眠宽限/最小保持）、HID 缓存（枚举失败或空结果保留旧值、确认空清空、部分枚举复用、被更新枚举取代、旧可信结果回填、旧失败不写入）、接口路径解析、TID 缓存（命中优先、失败回退并更新、Offline 汇总、Unsupported 汇总、不同路径隔离、宽限过期、64 条上限淘汰）、鼠标/键盘识别过滤、鼠标品牌（HID 厂商字符串优先、空厂商字符串按 VID `0x1532` 回退 `Razer`、其他 VID 不回退）。
+  - `src/main.rs` 42 个：活动设备选择与推进、轮询合并与手动 rescan 保持、worker 启动失败恢复、看门狗释放与迟到结果丢弃、设备变化重试计数、自启查询/设置看门狗与过期结果、待处理自启点击、托盘对账分支与退避、档位阈值、2× 源尺寸、掩码 WORD 行跨度、卡片布局边距/居中 x/锚点冻结/光标回退锚点/DPI 缩放/文字墨迹中心、鼠标消息有符号客户端坐标解码、消息嵌套重入延迟与借用检测、托盘名称与注册（活动设备品牌、空品牌/无设备回退 `Razer`、`szTip` UTF-16 NUL 终止与截断、仅品牌变化触发 `NIM_MODIFY`、v4 事件低 16 位解析、`NIF_TIP` 保留而不设 `NIF_SHOWTIP`）。
   - `src/platform.rs` 12 个：日志路径与超限轮转、自启 XML 状态判定（On/Off/Unknown、禁用、无登录触发器、路径不匹配、格式损坏、实体反转义、大小写不敏感）、临时 XML 创建与清理、`schtasks` 系统路径、账户解析，以及 `window_results` 结果只取一次/窗口关闭后丢弃迟到结果。
 - 仓库没有真实鼠标、Explorer 重启、睡眠恢复或任务计划程序服务的自动化集成测试，这些路径需实机验证；单元测试重点锁住了容易回归的协议/缓存/退避/布局/消息重入逻辑。
 - 构建检查记录（2026-12-21，拆分 manifest 后）：`cargo fmt --check`、`cargo check`、`cargo check --release` 通过；确认 Debug 清单生成 `asInvoker`，Release 默认生成 `requireAdministrator`，定义 `BATTERY_NO_ADMIN=1` 时 Release 生成 `asInvoker`。
+- 居中悬停提示与构建验证（2026-12-25，历史记录：自绘居中气泡随后按需求整体移除，当前行为见下一节“禁用悬停提示与构建验证”）：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（当时 82 个单元测试）、`cargo build --release` 全部通过；release 部署为 `D:\Battery\Battery.exe`（643,584 字节，SHA-256 `8E2C3C1A0B201725C544A9955634F502CD06F467523741DD6D3605FFDC7FFF1E`，与 `target\release\Battery.exe` 一致）。
+  - 品牌来源：HID 顶层集合厂商字符串实测为 `Razer`，直接作为 `brand` 缓存并用于 `szTip`（`NIF_TIP`）；即使鼠标处于离线状态（图标为灰色），活动设备仍保留枚举到的品牌并显示 `Razer`。UIA 中托盘项名称为 `Razer`。
+  - 居中验证（本机 Y7000P 2024，Windows 11 26300，150% DPI，托盘图标矩形 `(2145,1528)-(2193,1600)`，centerX 2169）：光标分别位于图标中心、中心右 18px、中心左 18px 悬停时，自绘提示框均为 `(2133,1475)-(2206,1522)`、centerX 2170、73×47 px，不随光标偏移；鼠标移出图标后提示框隐藏（`NIN_POPUPCLOSE`）。对比实验中启用 `NIF_SHOWTIP` 的 v4 构建和传统构建同样跟随光标，未设置 `NIF_SHOWTIP` 时 Shell 不再绘制 `Xaml_WindowedPopupClass` 标准提示框，但 `NIN_POPUPOPEN`/`NIN_POPUPCLOSE` 仍正常到达。
+  - 交互验证：悬停后左键单击，提示立即隐藏、卡片打开；再次单击卡片关闭、提示未残留；移出后无提示框。部署后 `D:\Battery\Battery.log` 无 WARN/ERROR 记录。
+- 禁用悬停提示与构建验证（2026-12-25）：按新需求明确不启用 Explorer 标准悬停提示，也不自绘任何气泡；移除 `Battery.Tray.Tooltip` 窗口类、提示窗口过程、`show_tooltip` / `hide_tooltip` / `refresh_tooltip`、`TooltipLayout`、`tooltip_origin` / `tooltip_origin_in`、`Fonts::tooltip` 及 `NIN_POPUPOPEN` / `NIN_POPUPCLOSE` 处理，并删除提示布局与提示定位 2 个测试。`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（80 个单元测试：39 个库测试 + 41 个主程序测试）、`cargo build --release` 全部通过；release 部署为 `D:\Battery\Battery.exe`（640,512 字节，SHA-256 `943251761823CAFD48CAA1CF888F05CDCB6206160C6BAAC573977F57444BD7A8`，与 `target\release\Battery.exe` 一致）。
+  - 注册与名称：`tray_data` 仍使用 `NIF_MESSAGE | NIF_ICON | NIF_TIP`、不设置 `NIF_SHOWTIP`，并在 `NIM_ADD` 后调用 `NIM_SETVERSION` 设为 `NOTIFYICON_VERSION_4`；`szTip` 由 `tip_field(tray_name())` 写入当前主鼠标品牌（本机 `Razer`），仅用于无障碍（UIA）名称，品牌变化仍触发 `NIM_MODIFY`。
+  - 部署：先向旧 `Battery.Tray.Main`（旧 PID 16092）投递 `WM_CLOSE`，旧进程正常退出（旧版 `Battery.Tray.Tooltip` 窗口随之消失）；复制新 exe 并核对 SHA-256，通过计划任务 `Battery` 启动，新进程 PID 15052，任务状态 Running。Legion Vane 的对应部署与验证记录见 Legion 仓库 `assets/docs.md`。
+  - 实机验证（本机 Y7000P 2024，Windows 11 26300，2560×1600，150% DPI，托盘图标矩形 `(2145,1528)-(2193,1600)`，中心 `(2169,1564)`）：分别从图标左缘进入并停在 `(2169,1564)`（中心）、`(2187,1564)`（+18px）、`(2151,1564)`（−18px），每次轮询 2.8 秒，可见的 `Xaml_WindowedPopupClass`、`Battery.Tray.Tooltip`、`tooltips_class32`、`#32768` 窗口数量始终为 0，卡片保持隐藏；移开光标后仍为 0。相关窗口枚举中不再存在 `Battery.Tray.Tooltip` 类。
+  - 交互与无障碍回归：左键单击 Battery 打开 `Battery.Tray.Card` 450×168，位于 `(1944,1348)-(2394,1516)`，再次单击隐藏；UIA 中托盘按钮名称为 `Razer`（矩形 `2145,1528,48,72`）。部署后 `D:\Battery\Battery.log` 最新运行段无 `WARN` / `ERROR`，也没有 `tray tooltip shown` / `hidden` 记录。内部标识 `Battery.Tray.Main` / `Battery.Tray.Card` 保持不变。
+- 代码审查与回归验证（2026-12-25）：通读 `src/main.rs`、`src/device.rs`、`src/platform.rs`、`build.rs`、`Cargo.toml` 并结合静态检查与实机回归；保持无悬停提示、品牌 UIA 名称与全部既有行为不变。
+  - 修复与整理：
+    - `src/main.rs`：移除与全局静态 `TASKBAR_CREATED` 重复的 `App.taskbar_created` 字段及主入口中的对应赋值；`TaskbarCreated` 改由 `main_proc` 在借用检查前用静态消息 ID 分派到 `App::on_taskbar_created`，不再在每条消息上比较字段；低级鼠标钩子安装失败改为记录 WARN；`tray_contains_screen` 复用 `tray_rect_valid`。
+    - 提取 `mouse_pos(lp)` 统一卡片 `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP` / `WM_RBUTTONDOWN` 的有符号坐标解码，新增 `mouse_pos_decodes_signed_client_coordinates` 测试（正/负/零坐标）。
+    - 删除 `make_font` 中所有调用都传 0 的 `fallback_px` 参数及对应分支；`tray_icon_pixels` / `fill_circle` 的函数内常量移到函数顶部；`Fonts::new` 使用 `Self`，`pct_w` 使用 `map_or`；主入口对无参方法改用 `App::...` 方法引用。
+    - `src/device.rs`：`razer::command_args` 移除循环内始终为 `NoReply` 的冗余 `res` 变量，结束后直接返回 `(Rz::NoReply, vec![])`；离线占位条目构造直接移动 `brand`，去掉多余克隆。
+    - `src/platform.rs`：`query_failure_state` 对“查询失败且任务缺失未确认”的警告改为统一准确措辞，覆盖任务文件存在与无法判断两种 `Unknown` 情况。
+    - 悬停提示复测：复核 Legion 提示复现时发现仅用 `SetCursorPos` 不会触发 Explorer 的悬停提示，不能作为验证手段；改用绝对/相对 `mouse_event` 注入真实鼠标事件后确认 Battery 未显示标准提示或自绘气泡。最终方案保持官方组合而不加定时器兜底：新图标 `Add` 成功后调用 `NIM_SETVERSION` 设置 `NOTIFYICON_VERSION_4`，注册载荷只设 `NIF_MESSAGE | NIF_ICON | NIF_TIP`、不设 `NIF_SHOWTIP`，`szTip` 仅作为 UIA 名称，不创建或绘制任何自绘提示。
+  - 构建与测试：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cargo build --release` 全部通过。`cargo test` 共运行 **81 个单元测试**：库测试 39 个（`device` 27 + `platform` 12）+ 主程序测试 42 个（新增鼠标坐标解码 1 个；此前为 39 + 41 = 80），doc-test 0 个。
+  - 构建产物与部署：最终 release `target\release\Battery.exe` 为 **640,000 字节**，SHA-256 `AAAADEE007DEF1A1567B46652A4452DCFB8E56CB1187FC2C9FA141D5C44047A9`；向旧进程的 `Battery.Tray.Main` 投递 `WM_CLOSE` 后均正常退出并移除托盘图标，复制为 `D:\Battery\Battery.exe` 并核对 SHA-256 一致，再由计划任务 `Battery` 启动，当前进程 PID 3512，任务状态 Running。
+  - 实机回归（2560×1600，150% DPI）：
+    - 无悬停提示（真实鼠标事件）：Battery 图标矩形 `(2145,1528)-(2193,1600)`、中心 `(2169,1564)`；对最终进程（PID 3512）用绝对 `mouse_event` 从屏幕中部移入图标中心并持续微动悬停 6 秒：除 Explorer 位于屏幕左缘的无内容小宿主窗口（12×14，`(-6,1526)-(6,1540)`）外，无可见的 `Xaml_WindowedPopupClass` 提示气泡、`Battery.Tray.Tooltip`、`tooltips_class32` 或 `#32768`，卡片保持隐藏；只调用 `SetCursorPos` 不会触发 Explorer 悬停提示，不能作为验证手段。
+    - 卡片与操作：左键打开 `Battery.Tray.Card` 450×168，位于 `(1944,1348)-(2394,1516)`；截图核对设备名 `Razer Viper V3 HyperSpeed`、灰色未连接状态、自启开关开启以及“自启 / 刷新 / 退出”布局正常。点击卡片中间“刷新”按钮 `(2168,1471)` 后卡片保持打开，日志记录 `card button: refresh`、`starting device poll: generation=3 rescan=true`、`HID enumeration complete` 与 `device poll complete: generation=3`；随后点击托盘图标关闭卡片。再次打开后点击 `(300,300)`，低级鼠标钩子触发 `dismissing card (outside click)` 并隐藏卡片。
+    - `TaskbarCreated`：卡片打开时向主窗口投递注册消息 `0xC0B4`，卡片隐藏、进程存活、托盘图标矩形仍为 `(2145,1528)-(2193,1600)`，日志记录 `TaskbarCreated received; reconciling tray icon`；随后左键重新打开卡片且位置不变。
+    - 单实例与右键：启动第二实例 `Battery.exe`，5 秒内以退出码 0 退出，系统中仍只有一个 Battery 进程，卡片保持隐藏；右键点击托盘图标不弹出菜单（可见 `#32768` 数量为 0）也不打开卡片。
+    - 无障碍与日志：UIA 托盘按钮名称为 `Razer`（矩形 `2145,1528,48,72`），Legion 仍在 `(2193,1528,48,72)`。最终部署后 `D:\Battery\Battery.log` 最新运行段 `WARN` / `ERROR` 为 0，无 tooltip 记录，无鼠标钩子安装或动画定时器失败告警。临时验证脚本与卡片截图已清理。
+
+### 恢复 Explorer 标准 `Battery` tooltip（2026-12-25）
+
+> 本节记录最终版本，取代前面关于“悬停提示禁用”“szTip 使用当前主鼠标品牌/Razer”“品牌变化触发 `NIM_MODIFY`”的当前行为描述；历史记录保留原样。
+
+- 改动：`src/main.rs` 新增固定 `TRAY_NAME = "Battery"`（移除 `DEFAULT_BRAND` 与动态 `tray_name()`）；`tray_data` 的 `uFlags` 增加 `NIF_SHOWTIP`（`NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP`），`szTip = tip_field("Battery")`；`TrayKey` 移除 `name` 字段，品牌变化不再触发托盘更新；`WM_TRAY` 仍只处理 `WM_LBUTTONUP`，忽略 `NIN_POPUPOPEN` / `NIN_POPUPCLOSE`；保留 `NIM_ADD` 后 `NIM_SETVERSION = NOTIFYICON_VERSION_4`，程序不自绘提示。
+- 测试调整：`tray_data_enables_the_standard_tooltip_with_the_battery_name` 断言四个标志含 `NIF_SHOWTIP` 且 `szTip` 为 `Battery`；`tray_key_changes_with_icon_band_connection_and_size` 取代原品牌/仅名称变化测试；`tip_field` 测试改用 `Battery`。
+- 构建与测试：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（39 库 + 41 主程序 = 80）、`cargo clean --release -p battery` 后 `cargo build --release` 全部通过。release `639,488` 字节，SHA-256 `CFA4DFCF6EB5348866893336B761551D27561E45C6C04B942B124235F930C265`；部署到 `D:\Battery\Battery.exe`（哈希一致），当前进程 PID 10036，计划任务 `Battery` 状态 Running。
+- 实机验证（2560×1600，150% DPI）：
+  - UIA 托盘按钮名称为 `Battery`（矩形 `(2145,1528)-(2193,1600)`），Legion 为 `Legion`（矩形 `(2193,1528)-(2241,1600)`），无 `Razer` 残留。
+  - 真实鼠标事件移入 Battery 图标并微动悬停：出现 Explorer 标准 `Xaml_WindowedPopupClass` 提示框 `(2123,1460)-(2223,1523)`，UIA 文本包含 `Battery`，截图确认气泡显示 “Battery”；移出后隐藏。
+  - 完整功能回归：左键卡片打开 `(1944,1348)-(2394,1516)`（450×168），显示 `Razer Viper V3 HyperSpeed` / 61% / 绿色电量条 / 自启开关开启；点击“刷新”触发 `rescan=true` 轮询并回读 61%，卡片保持打开；点击外部由低级鼠标钩子关闭；点击“自启”关闭后任务 `Battery` 被删除，再点击重建为 `D:\Battery\Battery.exe`；点击“退出”进程退出，通过计划任务重启后新进程 PID 10036、任务 Running。第二实例 1.03s 内退出码 0、不唤醒卡片；右键托盘图标不弹菜单/不打开卡片；`TaskbarCreated` 广播后卡片隐藏并恢复图标；连续 5 轮卡片开合句柄 160→160、线程 4→4、工作集约 6.1MB；日志最新运行段 24 行、`WARN` / `ERROR` 为 0，无残留 `battery-task-*.xml`；`README.md` 已同步为标准 `Battery` tooltip 说明。
 
 ## 已知限制与维护注意事项
 
@@ -436,7 +482,7 @@
 - 仅支持 VID `0x1532` 且具有 91 字节 feature report 的 USB/2.4 GHz 雷蛇鼠标；不读取其他品牌、键盘、耳机和蓝牙设备。只显示第一只检测到的雷蛇鼠标，其他雷蛇设备即使被后台轮询也不会显示，直到当前主设备的接收器/线缆真正消失。
 - 只使用电量命令 class `07` id `80`；充电命令 `07/84` 仅存在于协议注释中，没有充电动画或充电状态展示。
 - 没有设备时托盘保留灰色图标，但左键单击不会打开卡片（只写日志）；第二次启动 exe 只静默退出，不会像 Legion 那样唤出已运行实例的卡片。
-- 卡片和托盘支持的操作固定（托盘左键开关卡片、卡片内左键按钮；无右键菜单、无悬停提示）；Battery 的托盘回调是传统 `WM_TRAY` 且未调用 `NIM_SETVERSION`，只处理 `WM_LBUTTONUP`。Windows 可能把新通知区域图标放进隐藏图标区，可在“设置 > 个性化 > 任务栏 > 其他系统托盘图标”启用或从溢出区拖出。
+- 卡片和托盘支持的操作固定（托盘左键开关卡片、卡片内左键按钮；悬停托盘图标时显示 Explorer 标准 `Battery` tooltip；无右键菜单）；托盘回调使用 `NOTIFYICON_VERSION_4` 的 `WM_TRAY` 事件，只处理 `WM_LBUTTONUP`，`NIN_POPUPOPEN` / `NIN_POPUPCLOSE` 被忽略（标准提示由 Explorer 绘制）。注册载荷设置 `NIF_TIP | NIF_SHOWTIP`，`szTip` 固定为 `Battery`，同时作为 UIA 名称；卡片定位依赖 `Shell_NotifyIconGetRect` 获取图标矩形。Windows 可能把新通知区域图标放进隐藏图标区，可在“设置 > 个性化 > 任务栏 > 其他系统托盘图标”启用或从溢出区拖出。
 - 刷新间隔（60 秒）和颜色阈值（15/30/50）不可配置；无配置文件、语言切换、历史/统计/告警/监控/更新检查等功能。
 - 自启动任务绑定当前登录用户（`InteractiveToken`）和启用时的 exe 绝对路径；移动/重命名 exe 后旧任务会被判为 `Off`，需要在卡片里关闭再打开自启（或重新点击自启）重建任务。任务 XML 状态解析采用简化字符串匹配，若 `schtasks /XML` 输出格式变化或本地化导致标签不匹配会显示 `Unknown`（界面按关闭处理）。
 - 日志始终写在 exe 同级目录；若所在目录不可写，日志打开失败后会按 60 秒退避重试，期间日志行丢弃。只保留一个旧日志 `Battery.log.old`。

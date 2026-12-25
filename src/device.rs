@@ -12,6 +12,8 @@ pub struct DeviceStatus {
     /// Stable identity across polls.
     pub key: String,
     pub name: String,
+    /// Mouse brand read from the HID manufacturer string (with a vendor fallback).
+    pub brand: String,
     /// 0..=100, or -1 when unknown right now.
     pub percent: i32,
     /// false: receiver present, mouse switched off.
@@ -28,11 +30,26 @@ impl Default for DeviceStatus {
         Self {
             key: String::new(),
             name: String::new(),
+            brand: String::new(),
             percent: -1,
             connected: true,
             grace_sec: 0,
             hw: None,
         }
+    }
+}
+
+/// Brand used as the tray icon's accessibility (UIA) name. The HID manufacturer string is used
+/// directly; only when it is empty or unavailable does the Razer vendor id fall back to the known
+/// brand name.
+pub fn mouse_brand(manufacturer: &str, vid: u16) -> String {
+    let manufacturer = manufacturer.trim();
+    if !manufacturer.is_empty() {
+        return manufacturer.to_owned();
+    }
+    match vid {
+        0x1532 => "Razer".to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -380,6 +397,24 @@ mod missing_tests {
 }
 
 #[cfg(test)]
+mod brand_tests {
+    use super::mouse_brand;
+
+    #[test]
+    fn manufacturer_string_is_used_directly() {
+        assert_eq!(mouse_brand("Razer", 0x1532), "Razer");
+        assert_eq!(mouse_brand("  Logitech  ", 0x046D), "Logitech");
+    }
+
+    #[test]
+    fn empty_manufacturer_falls_back_by_vendor() {
+        assert_eq!(mouse_brand("", 0x1532), "Razer");
+        assert_eq!(mouse_brand("   ", 0x1532), "Razer");
+        assert_eq!(mouse_brand("", 0x046D), "");
+    }
+}
+
+#[cfg(test)]
 mod cache_tests {
     use super::{HidCache, commit_hid_enumeration, update_hid_cache};
     use crate::device::hid::HidColl;
@@ -579,8 +614,9 @@ pub mod hid {
     };
     use windows::Win32::Devices::HumanInterfaceDevice::{
         HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
-        HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
-        HidD_GetProductString, HidD_SetFeature, HidP_GetCaps, PHIDP_PREPARSED_DATA,
+        HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetManufacturerString,
+        HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetCaps,
+        PHIDP_PREPARSED_DATA,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Storage::FileSystem::{
@@ -596,6 +632,8 @@ pub mod hid {
         pub path: String,
         /// Product string, read while enumeration already has the handle open.
         pub product: String,
+        /// Manufacturer string (mouse brand), read while enumeration has the handle open.
+        pub manufacturer: String,
         pub vid: u16,
         pub pid: u16,
         pub usage_page: u16,
@@ -784,6 +822,7 @@ pub mod hid {
                 c.usage_id = caps.Usage;
                 c.feature_len = caps.FeatureReportByteLength;
                 c.product = read_product_string(h);
+                c.manufacturer = read_manufacturer_string(h);
                 let _ = CloseHandle(h);
                 out.push(c);
             }
@@ -842,21 +881,29 @@ pub mod hid {
         }
     }
 
-    fn read_product_string(h: HANDLE) -> String {
-        let mut name = [0u16; 128];
+    fn read_hid_string(h: HANDLE, read: unsafe fn(HANDLE, *mut c_void, u32) -> bool) -> String {
+        let mut buf = [0u16; 128];
         let ok = unsafe {
-            HidD_GetProductString(
+            read(
                 h,
-                name.as_mut_ptr() as *mut c_void,
-                (name.len() * 2 - 2) as u32,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 2 - 2) as u32,
             )
         };
         if !ok {
             return String::new();
         }
-        crate::platform::util::from_wide(&name)
+        crate::platform::util::from_wide(&buf)
             .trim_end()
             .to_string()
+    }
+
+    fn read_product_string(h: HANDLE) -> String {
+        read_hid_string(h, HidD_GetProductString)
+    }
+
+    fn read_manufacturer_string(h: HANDLE) -> String {
+        read_hid_string(h, HidD_GetManufacturerString)
     }
 
     #[cfg(test)]
@@ -906,7 +953,7 @@ pub mod razer {
     use std::time::{Duration, Instant};
 
     use super::hid::{HidColl, HidDev};
-    use crate::device::{DeviceStatus, PollContext};
+    use crate::device::{DeviceStatus, PollContext, mouse_brand};
     use crate::logging;
     use crate::platform::util::{clamp100, hex4, sleep_ms};
 
@@ -1079,7 +1126,6 @@ pub mod razer {
             r[88] = crc;
         }
         let mut send = true;
-        let mut res = Rz::NoReply;
         for attempt in 0..8 {
             if send && !d.set_feature(&rep) {
                 logging::warn(&format!(
@@ -1089,7 +1135,6 @@ pub mod razer {
             }
             sleep_ms(if attempt == 0 { 15 } else { 40 });
             send = true;
-            res = Rz::NoReply;
             let Some(resp) = d.get_feature(0).filter(|r| r.len() >= 91) else {
                 continue;
             };
@@ -1117,7 +1162,7 @@ pub mod razer {
                 _ => {}
             }
         }
-        (res, vec![])
+        (Rz::NoReply, vec![])
     }
 
     fn clean_name(n: &str) -> String {
@@ -1216,6 +1261,9 @@ pub mod razer {
             if !existing.connected && s.connected {
                 existing.connected = true;
                 existing.percent = s.percent;
+                if !s.brand.is_empty() {
+                    existing.brand = s.brand;
+                }
             }
             ctx.claim(vid, pid);
         } else {
@@ -1240,6 +1288,7 @@ pub mod razer {
                 if !is_mouse(&ctx.colls, vid, pid, &name) {
                     continue;
                 }
+                let brand = mouse_brand(&c.manufacturer, vid);
                 let Some(d) = HidDev::open_feature_only(&c) else {
                     logging::warn(&format!(
                         "Razer: failed to open feature interface: {name} (PID {}) path={}",
@@ -1283,6 +1332,7 @@ pub mod razer {
                             offline_fallback = Some(DeviceStatus {
                                 key: format!("razer:{}", hex4(pid)),
                                 name,
+                                brand,
                                 grace_sec: 120,
                                 connected: false,
                                 ..Default::default()
@@ -1314,6 +1364,7 @@ pub mod razer {
                     DeviceStatus {
                         key: format!("razer:{}", hex4(pid)),
                         name,
+                        brand,
                         percent,
                         grace_sec: 120,
                         ..Default::default()

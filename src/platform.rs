@@ -512,16 +512,15 @@ pub mod autostart {
         // `schtasks` uses the same failure exit code for "task not found" and for task-service
         // errors. The task file lets us distinguish a genuinely absent task from a failed query.
         let file_exists = task_file_exists();
-        let state = match file_exists {
+        match file_exists {
             Some(false) => AutostartState::Off,
-            Some(true) | None => AutostartState::Unknown,
-        };
-        if state == AutostartState::Unknown {
-            logging::warn(&format!(
-                "could not determine whether task file exists (task_file_exists={file_exists:?}); autostart state unknown"
-            ));
+            Some(true) | None => {
+                logging::warn(&format!(
+                    "schtasks query failed and task absence is not confirmed (task_file_exists={file_exists:?}); autostart state unknown"
+                ));
+                AutostartState::Unknown
+            }
         }
-        state
     }
 
     fn task_file_exists() -> Option<bool> {

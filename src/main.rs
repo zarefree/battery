@@ -31,7 +31,8 @@ use windows::Win32::UI::HiDpi::{
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICONIDENTIFIER,
     Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -92,6 +93,11 @@ const POLL_RETRY_MAX_MS: u32 = 60_000;
 const MAIN_CLASS: PCWSTR = w!("Battery.Tray.Main");
 const CARD_CLASS: PCWSTR = w!("Battery.Tray.Card");
 const TRAY_UID: u32 = 1;
+/// Capacity of `NOTIFYICONDATAW::szTip`, including the terminating NUL.
+const TIP_CAPACITY: usize = 128;
+/// Name stored in `szTip` (`NIF_TIP`): shown as Explorer's standard hover tooltip and
+/// exposed as the icon's accessibility (UIA) name.
+const TRAY_NAME: &str = "Battery";
 
 /// Cached `RegisterWindowMessageW("TaskbarCreated")` value so the main window procedure can
 /// recognise that broadcast even while the app state is temporarily borrowed by an outer message.
@@ -115,7 +121,7 @@ struct SwitchAnim {
     started: Instant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TrayKey {
     /// Only the colour band changes the icon, not every one-percent battery step.
     band: u8,
@@ -274,10 +280,10 @@ struct Fonts {
 impl Fonts {
     fn new(s: f32) -> Self {
         let px = |v: f32| (v * s).round().max(1.0) as i32;
-        Fonts {
+        Self {
             scale: s,
-            card_pct: make_font(px(12.0), 400, "Consolas", "Cascadia Mono", 0),
-            card_small: make_font(px(12.0), 400, "Microsoft YaHei UI", "Segoe UI", 0),
+            card_pct: make_font(px(12.0), 400, "Consolas", "Cascadia Mono"),
+            card_small: make_font(px(12.0), 400, "Microsoft YaHei UI", "Segoe UI"),
         }
     }
 }
@@ -354,7 +360,6 @@ struct App {
     tray_rect: RECT,
     /// Failed notification-icon updates use a one-shot retrying timer with bounded backoff.
     tray_retry_attempts: u32,
-    taskbar_created: u32,
     autostart_query: AutostartQuery,
     /// Target state from a click made before the first query finished. Apply only after the query
     /// tells us the current state, so a shown-off switch cannot accidentally disable a live task.
@@ -469,7 +474,6 @@ impl App {
             tray_key: None,
             tray_rect: RECT::default(),
             tray_retry_attempts: 0,
-            taskbar_created: 0,
             autostart_query: AutostartQuery::default(),
             autostart_toggle_pending: None,
             autostart_set: None,
@@ -1070,9 +1074,13 @@ impl App {
             connected,
             size: render_size,
         };
+        let key_changed = self.tray_key.as_ref() != Some(&key);
+        let icon_changed = self.tray_icon.0.is_null()
+            || self.tray_key.as_ref().is_none_or(|old| {
+                old.band != key.band || old.connected != key.connected || old.size != key.size
+            });
         let mut old_icon = None;
-        let mut old_key = None;
-        if self.tray_icon.0.is_null() || self.tray_key != Some(key) {
+        if icon_changed {
             let icon = make_tray_icon(render_size, percent, connected);
             if icon.0.is_null() {
                 logging::error(&format!(
@@ -1081,33 +1089,30 @@ impl App {
                 self.schedule_tray_retry();
                 return (false, false);
             }
-            old_key = self.tray_key;
             old_icon = Some(std::mem::replace(&mut self.tray_icon, icon));
-            // Even if adding/modifying the shell icon fails, the in-memory icon matches the
-            // requested state. Retrying the shell operation must not rebuild the bitmap.
-            self.tray_key = Some(key);
         }
 
-        let icon_changed = old_icon.is_some();
-        let (updated, rect_invalidated) = self.commit_tray(icon_changed);
+        let changed = icon_changed || key_changed;
+        let (updated, rect_invalidated) = self.commit_tray(changed);
         if updated {
-            if let Some(old) = old_icon {
+            if let Some(old) = old_icon.filter(|icon| !icon.0.is_null()) {
                 unsafe {
                     let _ = DestroyIcon(old);
                 }
             }
+            self.tray_key = Some(key);
             self.cancel_tray_retry();
             return (true, rect_invalidated);
         }
 
         // The shell may still be using the previous icon. Put it back and destroy the
         // replacement instead of destroying a handle that the notification area owns.
+        // `tray_key` was not replaced yet, so the update is retried.
         if let Some(old) = old_icon.filter(|icon| !icon.0.is_null()) {
             let replacement = std::mem::replace(&mut self.tray_icon, old);
             unsafe {
                 let _ = DestroyIcon(replacement);
             }
-            self.tray_key = old_key;
         }
         // Do not latch `tray_added` to false here. A failed Modify can mean Explorer is busy
         // while the old icon is still registered.
@@ -1164,33 +1169,55 @@ impl App {
         unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.clamp(16, 64)
     }
 
+    /// `szTip` holds `Battery`; `NIF_TIP` exposes it as the UIA name and `NIF_SHOWTIP` enables
+    /// Explorer's standard hover tooltip under `NOTIFYICON_VERSION_4`.
     fn tray_data(&self) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.main,
             uID: TRAY_UID,
-            uFlags: NIF_MESSAGE | NIF_ICON,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: WM_TRAY,
             hIcon: self.tray_icon,
+            szTip: tip_field(TRAY_NAME),
             ..Default::default()
+        }
+    }
+
+    /// Switches a newly added icon to `NOTIFYICON_VERSION_4`. The shell then reports events in
+    /// `LOWORD(lParam)` (see `tray_event`); `NIF_SHOWTIP` in `tray_data` enables Explorer's
+    /// standard `Battery` tooltip.
+    fn set_tray_version(&self) {
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.main,
+            uID: TRAY_UID,
+            uCallbackMessage: WM_TRAY,
+            Anonymous: NOTIFYICONDATAW_0 {
+                uVersion: NOTIFYICON_VERSION_4,
+            },
+            ..Default::default()
+        };
+        if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool() {
+            logging::warn("failed to set tray icon version 4");
         }
     }
 
     /// Applies the current icon and reconciles the app's belief with the shell. A failed Add is
     /// not treated as final: the same window/id can still be registered after a TaskbarCreated
     /// replay, in which case Modify is the operation that succeeds.
-    fn commit_tray(&mut self, icon_changed: bool) -> (bool, bool) {
+    fn commit_tray(&mut self, changed: bool) -> (bool, bool) {
         if self.tray_icon.0.is_null() {
             return (false, false);
         }
         let was_present = self.tray_added;
-        if was_present && !icon_changed {
+        if was_present && !changed {
             // `reconcile_tray` treats this as an accepted no-op; skip building the large
             // NOTIFYICONDATAW payload on the common minute-poll path.
             return (true, false);
         }
         let d = self.tray_data();
-        let outcome = reconcile_tray(was_present, icon_changed, |call| {
+        let outcome = reconcile_tray(was_present, changed, |call| {
             let message = match call {
                 TrayCall::Add => NIM_ADD,
                 TrayCall::Modify => NIM_MODIFY,
@@ -1203,18 +1230,21 @@ impl App {
             // The cached rectangle belongs to a previous icon instance, or to an icon we had
             // stopped tracking. Query it again before positioning the card.
             self.tray_rect = RECT::default();
+            // NIM_SETVERSION must follow every NIM_ADD. Only do this for a fresh icon instance:
+            // a plain Modify keeps the version already registered by the shell.
+            self.set_tray_version();
         }
         if outcome.updated {
-            if icon_changed || outcome.readded || !was_present {
+            if changed || outcome.readded || !was_present {
                 let (percent, connected) = self.tray_state();
                 logging::info(&format!(
-                    "tray icon updated: was_present={was_present} icon_changed={icon_changed} readded={} connected={connected} percent={percent}",
+                    "tray icon updated: was_present={was_present} changed={changed} readded={} connected={connected} percent={percent}",
                     outcome.readded
                 ));
             }
         } else {
             logging::warn(&format!(
-                "tray icon update failed: was_present={was_present} icon_changed={icon_changed} present={}",
+                "tray icon update failed: was_present={was_present} changed={changed} present={}",
                 outcome.present
             ));
         }
@@ -1250,6 +1280,16 @@ impl App {
             }
             self.tray_retry_attempts = 0;
         }
+    }
+
+    fn on_taskbar_created(&mut self) {
+        // This can also arrive after a DPI/taskbar change while the shell still owns
+        // the icon. sync_tray reconciles with Modify before treating it as gone.
+        logging::info("TaskbarCreated received; reconciling tray icon");
+        self.tray_added = false;
+        self.tray_rect = RECT::default();
+        self.hide_card();
+        self.sync_tray();
     }
 
     fn update_tray_rect(&mut self) {
@@ -1453,13 +1493,11 @@ impl App {
     }
 
     fn tray_contains_screen(&self, x: i32, y: i32) -> bool {
+        if !self.tray_rect_valid() {
+            return false;
+        }
         let r = self.tray_rect;
-        r.right > r.left
-            && r.bottom > r.top
-            && x >= r.left
-            && x < r.right
-            && y >= r.top
-            && y < r.bottom
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
     }
 
     /// A no-activate popup cannot hold `SetCapture` when our process is in the background, so a
@@ -1470,13 +1508,14 @@ impl App {
             if on {
                 if self.mouse_hook.0.is_null() {
                     let hinst = GetModuleHandleW(None).unwrap_or_default();
-                    if let Ok(hook) = SetWindowsHookExW(
+                    match SetWindowsHookExW(
                         WH_MOUSE_LL,
                         Some(mouse_hook),
                         Some(HINSTANCE(hinst.0)),
                         0,
                     ) {
-                        self.mouse_hook = hook;
+                        Ok(hook) => self.mouse_hook = hook,
+                        Err(_) => logging::warn("failed to install card dismissal mouse hook"),
                     }
                 }
             } else if !self.mouse_hook.0.is_null() {
@@ -1682,7 +1721,7 @@ impl App {
         } else {
             0
         };
-        let pct_w = pct.as_ref().map(|p| p.w).unwrap_or(0);
+        let pct_w = pct.as_ref().map_or(0, |p| p.w);
 
         // The font body centre is often on a half pixel. Draw the dot at that exact position so
         // integer rounding cannot leave it visibly below the name.
@@ -1873,6 +1912,8 @@ impl App {
     }
 
     fn on_layout_change(&mut self) {
+        // The icon may move to another monitor/DPI; drop the cached rectangle so the card and
+        // tray icon size resolve from the fresh position.
         self.tray_rect = RECT::default();
         self.sync_tray();
         self.reanchor_card();
@@ -1959,6 +2000,36 @@ fn level_color(s: &DeviceStatus) -> COLORREF {
     level_color_for(s.percent, s.connected && s.percent >= 0)
 }
 
+/// Extracts the notification-area event from a `WM_TRAY` callback. With
+/// `NOTIFYICON_VERSION_4`, `LOWORD(lParam)` is the event and `HIWORD(lParam)` is the icon id;
+/// legacy callbacks put the mouse message directly in `lParam`. Mouse messages fit in 16 bits,
+/// so masking the low word covers both cases.
+fn tray_event(lp: LPARAM) -> u32 {
+    (lp.0 as u32) & 0xFFFF
+}
+
+/// Signed client coordinates carried by `WM_MOUSEMOVE` / button messages.
+fn mouse_pos(lp: LPARAM) -> (i32, i32) {
+    let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// Encodes text for `NOTIFYICONDATAW::szTip` (the icon's accessibility name), truncating to
+/// 127 UTF-16 code units and NUL-padding the fixed-size buffer. The shell requires the
+/// terminating NUL for a valid `szTip` string.
+fn tip_field(text: &str) -> [u16; TIP_CAPACITY] {
+    let mut field = [0u16; TIP_CAPACITY];
+    for (slot, unit) in field
+        .iter_mut()
+        .take(TIP_CAPACITY - 1)
+        .zip(text.encode_utf16())
+    {
+        *slot = unit;
+    }
+    field
+}
+
 /// Every appearance change in the tray icon is covered by these bands.
 fn tray_band(percent: i32, connected: bool) -> u8 {
     if !connected || percent < 0 {
@@ -1978,6 +2049,46 @@ fn centered_x(center2: i32, w: i32) -> i32 {
     ((center2 - w) as f32 * 0.5).round() as i32
 }
 
+/// Work area of the monitor containing `(x, y)`, if the monitor info query succeeds.
+fn monitor_work_area(x: i32, y: i32) -> Option<RECT> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork)
+    }
+}
+
+/// Places a popup of `w`×`h` centred horizontally on an icon whose doubled centre is `center2`
+/// (`left + right`) and whose vertical bounds are `top`/`bottom`. It sits above the icon, or below
+/// it when there is no room above (top taskbar), and is clamped inside `work` by `pad`. There is
+/// deliberately no cursor parameter: the popup's x never depends on where inside the icon the
+/// pointer happens to be.
+#[allow(clippy::too_many_arguments)]
+fn anchored_popup_origin(
+    center2: i32,
+    top: i32,
+    bottom: i32,
+    w: i32,
+    h: i32,
+    gap: i32,
+    work: Option<RECT>,
+    pad: i32,
+) -> (i32, i32) {
+    let mut x = centered_x(center2, w);
+    let mut y = top - h - gap;
+    if let Some(work) = work {
+        if y < work.top + pad {
+            y = bottom + gap;
+        }
+        x = x.clamp(work.left + pad, (work.right - w - pad).max(work.left + pad));
+        y = y.clamp(work.top + pad, (work.bottom - h - pad).max(work.top + pad));
+    }
+    (x, y)
+}
+
 /// Where the card goes relative to the notification-area icon. Normally above it; if the taskbar
 /// is at the top of the screen (or there is no room), below it.
 fn card_origin(
@@ -1989,34 +2100,9 @@ fn card_origin(
     scale: f32,
 ) -> (i32, i32) {
     let gap = (8.0 * scale).round() as i32;
-    let mut x = centered_x(center2, w);
-    let mut y = anchor_top - h - gap;
-    unsafe {
-        let pt = POINT {
-            x: center2.div_euclid(2),
-            y: anchor_top,
-        };
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            let pad = (8.0 * scale).round() as i32;
-            if y < mi.rcWork.top + pad {
-                y = anchor_bottom + gap;
-            }
-            x = x.clamp(
-                mi.rcWork.left + pad,
-                (mi.rcWork.right - w - pad).max(mi.rcWork.left + pad),
-            );
-            y = y.clamp(
-                mi.rcWork.top + pad,
-                (mi.rcWork.bottom - h - pad).max(mi.rcWork.top + pad),
-            );
-        }
-    }
-    (x, y)
+    let pad = (8.0 * scale).round() as i32;
+    let work = monitor_work_area(center2.div_euclid(2), anchor_top);
+    anchored_popup_origin(center2, anchor_top, anchor_bottom, w, h, gap, work, pad)
 }
 
 // ---- notification-area icon drawing ------------------------------------------------------------
@@ -2079,6 +2165,9 @@ fn tray_render_size(icon_size: i32) -> i32 {
 /// cannot show through as white blocks or black text lines. The icon is generated as straight-alpha
 /// BGRA pixels and handed to the shell as an HICON.
 fn tray_icon_pixels(size: i32, percent: i32, connected: bool) -> Vec<u32> {
+    // 16 samples per axis on the 2x source gives the same effective sampling density as 32 samples
+    // on a 1x source, so the drag preview gains spatial detail without increasing icon-build cost.
+    const SS: i32 = 16;
     let size = size.max(8);
     let s = size as f32;
     // Keep the old glyph's slim 160:224 silhouette. Match the canvas parity as well, so the glyph
@@ -2123,9 +2212,6 @@ fn tray_icon_pixels(size: i32, percent: i32, connected: bool) -> Vec<u32> {
     let alpha = if connected { 255 } else { 175 };
 
     let mut out = vec![0u32; (size * size) as usize];
-    // 16 samples per axis on the 2x source gives the same effective sampling density as 32 samples
-    // on a 1x source, so the drag preview gains spatial detail without increasing icon-build cost.
-    const SS: i32 = 16;
     for y in 0..size {
         for x in 0..size {
             let mut sum_a = 0u32;
@@ -2302,10 +2388,10 @@ impl Canvas {
     /// Filled circle with a fractional centre. Used for the status dot so it can sit exactly on the
     /// half-pixel centre of the name without integer rounding.
     fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, c: COLORREF, alpha: u32) {
+        const SAMPLES: i32 = 8;
         if radius <= 0.0 {
             return;
         }
-        const SAMPLES: i32 = 8;
         let x0 = (cx - radius).floor() as i32;
         let x1 = (cx + radius).ceil() as i32;
         let y0 = (cy - radius).floor() as i32;
@@ -2602,14 +2688,11 @@ fn draw_mask_parts(parts: &[(&str, i32)], font: HFONT) -> Mask {
     }
 }
 
-fn make_font(px: i32, weight: i32, face: &str, fallback: &str, fallback_px: i32) -> HFONT {
-    for (f, size) in [
-        (face, px),
-        (fallback, if fallback_px > 0 { fallback_px } else { px }),
-    ] {
+fn make_font(px: i32, weight: i32, face: &str, fallback: &str) -> HFONT {
+    for f in [face, fallback] {
         unsafe {
             let h = CreateFontW(
-                -size,
+                -px,
                 0,
                 0,
                 0,
@@ -2731,27 +2814,21 @@ fn push_layered(hwnd: HWND, canvas: &Canvas, at: Option<(i32, i32)>) {
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
         if app_is_borrowed() {
             // A nested message arrived while an outer window procedure is still borrowing App.
             // Re-post state-changing notifications instead of dropping them; they will run as
             // normal queued messages once the outer call has returned.
-            let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
             if let Some(deferred_lp) = deferred_main_lparam(msg, lp, taskbar_created) {
                 let _ = PostMessageW(Some(hwnd), msg, wp, deferred_lp);
                 return LRESULT(0);
             }
         }
+        if taskbar_created != 0 && msg == taskbar_created {
+            let _ = with_app(App::on_taskbar_created);
+            return LRESULT(0);
+        }
         let handled = with_app(|a| {
-            if msg == a.taskbar_created && msg != 0 {
-                // This can also arrive after a DPI/taskbar change while the shell still owns
-                // the icon. sync_tray reconciles with Modify before treating it as gone.
-                logging::info("TaskbarCreated received; reconciling tray icon");
-                a.tray_added = false;
-                a.tray_rect = RECT::default();
-                a.hide_card();
-                a.sync_tray();
-                return true;
-            }
             match msg {
                 WM_POLL_DONE => {
                     if let Some((generation, fresh)) =
@@ -2778,10 +2855,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     true
                 }
                 WM_TRAY => {
-                    // The notification icon uses the legacy callback: lParam is the mouse message.
+                    // NOTIFYICON_VERSION_4 reports the event in LOWORD(lParam) and the icon id
+                    // in HIWORD(lParam); mouse messages also fit in the low word, so the same
+                    // extraction still handles a legacy callback if NIM_SETVERSION failed.
+                    // Hover popup events are ignored: Explorer draws the standard "Battery"
+                    // tooltip and the app draws no hover tooltip of its own.
                     // A left click opens or closes the detail card.
-                    let event = lp.0 as u32;
-                    if event == WM_LBUTTONUP {
+                    if tray_event(lp) == WM_LBUTTONUP {
                         a.toggle_card();
                     }
                     true
@@ -2931,14 +3011,12 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         match msg {
             WM_MOUSEMOVE => {
-                let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let (x, y) = mouse_pos(lp);
                 with_app(|a| a.card_mouse(x, y));
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let (x, y) = mouse_pos(lp);
                 with_app(|a| {
                     if !a.card_contains(x, y) {
                         a.hide_card();
@@ -2947,8 +3025,7 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let (x, y) = mouse_pos(lp);
                 with_app(|a| {
                     if a.card_contains(x, y) {
                         a.card_click(x, y);
@@ -2959,8 +3036,7 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
-                let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let (x, y) = mouse_pos(lp);
                 with_app(|a| {
                     if !a.card_contains(x, y) {
                         a.hide_card();
@@ -3136,12 +3212,11 @@ fn main() -> ExitCode {
             logging::error("failed to create card window");
             return ExitCode::FAILURE;
         };
-
         APP.with(|cell| *cell.borrow_mut() = Some(App::new(main, card)));
         window_results::open(main);
         // Query the cached autostart state once at startup, mirroring Legion's initial load.
         // The only other refresh is when the card opens.
-        with_app(|a| a.request_autostart_refresh());
+        with_app(App::request_autostart_refresh);
 
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if taskbar_created == 0 {
@@ -3164,7 +3239,6 @@ fn main() -> ExitCode {
                 "ChangeWindowMessageFilterEx(TaskbarCreated) failed: {error}"
             ));
         }
-        with_app(|a| a.taskbar_created = taskbar_created);
 
         let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W {
             dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
@@ -3185,7 +3259,7 @@ fn main() -> ExitCode {
                 logging::error("failed to arm the periodic device poll timer");
             }
         });
-        with_app(|a| a.sync_tray());
+        with_app(App::sync_tray);
         with_app(|a| a.start_poll(true));
         logging::info("startup complete; entering message loop");
 
@@ -3224,15 +3298,19 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         APP, AUTOSTART_STUCK_AFTER, App, AutostartQuery, CardAnchor, CardLayout, Mask,
-        POLL_STUCK_AFTER, Tracked, TrayCall, WM_AUTOSTART_DONE, WM_AUTOSTART_SET_DONE,
+        POLL_STUCK_AFTER, Tracked, TrayCall, TrayKey, WM_AUTOSTART_DONE, WM_AUTOSTART_SET_DONE,
         WM_DEVICECHANGE_MSG, WM_DISMISS_CARD, WM_DISPLAYCHANGE, WM_POLL_DONE,
         WM_POWERBROADCAST_MSG, WM_SETTINGCHANGE, WM_TIMER, WM_TRAY, app_is_borrowed, centered_x,
-        deferred_main_lparam, icon_mask_bits, reconcile_tray, scale_for_dpi, tray_band,
-        tray_render_size, tray_retry_delay_ms, watchdog_ms,
+        deferred_main_lparam, icon_mask_bits, mouse_pos, reconcile_tray, scale_for_dpi, tip_field,
+        tray_band, tray_event, tray_render_size, tray_retry_delay_ms, watchdog_ms,
     };
     use battery::device::DeviceStatus;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIN_POPUPCLOSE, NIN_POPUPOPEN,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
 
     fn tracked(key: &str, connected: bool, percent: i32) -> Tracked {
         Tracked {
@@ -3313,6 +3391,84 @@ mod tests {
 
         assert_eq!(app.primary_key().as_deref(), Some("first"));
         assert_eq!(app.tray_state(), (35, true));
+    }
+
+    #[test]
+    fn tray_key_changes_with_icon_band_connection_and_size() {
+        let key = TrayKey {
+            band: 4,
+            connected: true,
+            size: 48,
+        };
+        assert_ne!(
+            key,
+            TrayKey {
+                band: 3,
+                ..key.clone()
+            }
+        );
+        assert_ne!(
+            key,
+            TrayKey {
+                connected: false,
+                ..key.clone()
+            }
+        );
+        assert_ne!(
+            key,
+            TrayKey {
+                size: 32,
+                ..key.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn tip_field_is_nul_terminated_utf16() {
+        let field = tip_field("Battery");
+        let expected: Vec<u16> = "Battery".encode_utf16().chain(std::iter::once(0)).collect();
+        assert_eq!(&field[..expected.len()], expected.as_slice());
+        assert!(field[expected.len()..].iter().all(|&unit| unit == 0));
+        assert_eq!(field[field.len() - 1], 0);
+    }
+
+    #[test]
+    fn tip_field_truncates_before_the_terminator() {
+        let long = "鼠".repeat(field_capacity() + 10);
+        let field = tip_field(&long);
+        assert!(field[..field.len() - 1].iter().all(|&unit| unit == 0x9F20));
+        assert_eq!(field[field.len() - 1], 0);
+    }
+
+    fn field_capacity() -> usize {
+        tip_field("").len()
+    }
+
+    #[test]
+    fn tray_event_reads_the_low_word_for_version_4_and_legacy_callbacks() {
+        // NOTIFYICON_VERSION_4: LOWORD(lParam) is the event, HIWORD(lParam) is the icon id.
+        assert_eq!(tray_event(LPARAM(0x0001_0202)), WM_LBUTTONUP);
+        assert_eq!(tray_event(LPARAM(0x0001_0406)), NIN_POPUPOPEN);
+        assert_eq!(tray_event(LPARAM(0x0001_0407)), NIN_POPUPCLOSE);
+        // Legacy callback: lParam is the mouse message itself.
+        assert_eq!(tray_event(LPARAM(0x0202)), WM_LBUTTONUP);
+        assert_eq!(tray_event(LPARAM(0x0001_0200)), WM_MOUSEMOVE);
+    }
+
+    #[test]
+    fn tray_data_enables_the_standard_tooltip_with_the_battery_name() {
+        let app = App::new(HWND::default(), HWND::default());
+        let data = app.tray_data();
+        let flags = data.uFlags;
+        assert_eq!(flags & NIF_MESSAGE, NIF_MESSAGE);
+        assert_eq!(flags & NIF_ICON, NIF_ICON);
+        assert_eq!(flags & NIF_TIP, NIF_TIP);
+        // NIF_SHOWTIP enables Explorer's standard hover tooltip under version 4; NIF_TIP
+        // also exposes "Battery" as the icon's UIA name.
+        assert_eq!(flags & NIF_SHOWTIP, NIF_SHOWTIP);
+        assert_eq!(data.uCallbackMessage, WM_TRAY);
+        let expected: Vec<u16> = "Battery".encode_utf16().chain(std::iter::once(0)).collect();
+        assert_eq!(&data.szTip[..expected.len()], expected.as_slice());
     }
 
     #[test]
@@ -3712,6 +3868,15 @@ mod tests {
             a: vec![0; 12],
         };
         assert_eq!(m.visual_center_y(), 3.0);
+    }
+
+    #[test]
+    fn mouse_pos_decodes_signed_client_coordinates() {
+        assert_eq!(mouse_pos(LPARAM(0x0040_0030)), (0x30, 0x40));
+        let negative =
+            LPARAM(((-5i16 as u16 as u32) | ((-10i16 as u16 as u32) << 16)) as i32 as isize);
+        assert_eq!(mouse_pos(negative), (-5, -10));
+        assert_eq!(mouse_pos(LPARAM(0)), (0, 0));
     }
 
     #[test]
