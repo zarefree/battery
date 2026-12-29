@@ -7,7 +7,7 @@
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::process::ExitCode;
@@ -60,8 +60,18 @@ const TIMER_POLL_WATCHDOG: usize = 7;
 const TIMER_AUTOSTART_QUERY_WATCHDOG: usize = 8;
 const TIMER_AUTOSTART_SET_WATCHDOG: usize = 9;
 const TIMER_TRAY_RETRY: usize = 10;
+const TIMER_CARD_ANIM: usize = 11;
 const SWITCH_ANIM_MS: u32 = 160;
 const SWITCH_ANIM_FRAME_MS: u32 = 16;
+/// Card transitions: opening fades in while sliding out from the tray icon and settles softly
+/// (cubic ease-out); closing is a little quicker and dissolves with a gentler quadratic tail, much
+/// like the Windows 11 tray flyouts. `CARD_SLIDE_PX` is in logical pixels and scales with DPI; it
+/// equals the resting gap above/below the tray icon so the hidden frame stops at the icon edge
+/// instead of overlapping it.
+const CARD_ANIM_FRAME_MS: u32 = 15;
+const CARD_OPEN_MS: u32 = 220;
+const CARD_CLOSE_MS: u32 = 160;
+const CARD_SLIDE_PX: f32 = 8.0;
 /// After a physical HID change, retry a still-stale cache or an empty device result quickly.
 /// Six one-second retries cover a slow Windows HID stack without waiting for the normal minute poll.
 const HID_RETRY_MS: u32 = 1_000;
@@ -119,6 +129,50 @@ struct SwitchAnim {
     from: f32,
     to: f32,
     started: Instant,
+}
+
+/// Layered-window reveal transition for the card. `value_at` returns 0.0 (hidden) through 1.0
+/// (fully shown); opacity and slide offset both follow that value, so reversing mid-flight picks
+/// up from the frame currently on screen without a jump.
+#[derive(Clone, Copy, Debug)]
+struct CardAnim {
+    from: f32,
+    to: f32,
+    opening: bool,
+    started: Instant,
+    duration: Duration,
+}
+
+impl CardAnim {
+    fn new(from: f32, opening: bool, now: Instant) -> Self {
+        let from = from.clamp(0.0, 1.0);
+        let to = if opening { 1.0 } else { 0.0 };
+        // Scale the duration by the remaining distance so an interrupted transition keeps the
+        // same travel speed instead of slowing down or lingering at the end.
+        let full_ms = if opening { CARD_OPEN_MS } else { CARD_CLOSE_MS } as f32;
+        let ms = (full_ms * (to - from).abs()).round().max(1.0) as u64;
+        Self {
+            from,
+            to,
+            opening,
+            started: now,
+            duration: Duration::from_millis(ms),
+        }
+    }
+
+    fn value_at(&self, now: Instant) -> f32 {
+        if now.saturating_duration_since(self.started) >= self.duration {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let t = (elapsed / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = if self.opening {
+            1.0 - (1.0 - t).powi(3)
+        } else {
+            1.0 - (1.0 - t).powi(2)
+        };
+        self.from + (self.to - self.from) * eased
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -344,9 +398,21 @@ struct App {
     resume_pending: bool,
     scanned: bool,
     fonts: Option<Fonts>,
+    /// Logically open: true while opening or fully shown, false while hidden or fading out.
     card_visible: bool,
     card_key: Option<String>,
     card_sig: u64,
+    /// Last rendered card content, reused for transition frames while the window fades/slides.
+    card_frame: Option<Canvas>,
+    /// Running open or close transition; `Some` drives the opacity/slide frames.
+    card_anim: Option<CardAnim>,
+    /// Exit was clicked; the tray is gone and the close transition or queued `WM_CLOSE` is in
+    /// flight. Stays set until `shutdown()` so messages queued ahead of `WM_CLOSE` cannot
+    /// recreate the tray icon or reopen the card.
+    card_exit_pending: bool,
+    /// `WM_CLOSE` was handed to the main window's delivery queue (the Win32 queue or the
+    /// deferred-overflow queue); never submit it twice.
+    card_exit_close_posted: bool,
     card_buttons: Vec<(CardButton, RECT)>,
     card_button_hover: Option<CardButton>,
     card_pos: (i32, i32),
@@ -463,6 +529,10 @@ impl App {
             card_visible: false,
             card_key: None,
             card_sig: 0,
+            card_frame: None,
+            card_anim: None,
+            card_exit_pending: false,
+            card_exit_close_posted: false,
             card_buttons: Vec::new(),
             card_button_hover: None,
             card_pos: (0, 0),
@@ -1045,6 +1115,11 @@ impl App {
     // ---- notification-area icon ----------------------------------------------------------------
 
     fn sync_tray(&mut self) {
+        if self.card_exit_pending {
+            // Exit removed the icon before fading the card out; a poll or layout message that
+            // arrives during that fade must not recreate the icon just before WM_CLOSE.
+            return;
+        }
         let (updated, rect_invalidated) = self.sync_tray_pass();
         if !updated {
             return;
@@ -1452,6 +1527,11 @@ impl App {
 
     fn toggle_card(&mut self) {
         logging::info("tray icon clicked");
+        if self.card_exit_pending {
+            // Exit was clicked and the tray icon is already gone; the close transition is about
+            // to terminate the process, so a stale click must not reopen the card.
+            return;
+        }
         if self.card_visible {
             logging::info("hiding card");
             self.hide_card();
@@ -1477,7 +1557,136 @@ impl App {
         self.card_scale = scale_for_anchor(anchor);
         self.ensure_fonts(self.card_scale);
         self.request_autostart_refresh();
+        self.open_card();
+    }
+
+    /// Current visual reveal: 0 hidden, 1 fully shown. Between transitions it follows
+    /// `card_visible`, so a closing window can keep fading while already logically dismissed.
+    fn card_reveal_at(&self, now: Instant) -> f32 {
+        match self.card_anim {
+            Some(anim) => anim.value_at(now),
+            None if self.card_visible => 1.0,
+            None => 0.0,
+        }
+    }
+
+    fn stop_card_anim_timer(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_CARD_ANIM);
+        }
+    }
+
+    /// Opens the card: shows the first frame at the current reveal (0 unless reopening mid-close)
+    /// and starts the reveal transition. If Windows refuses the frame timer, snap to the end.
+    fn open_card(&mut self) {
+        if self.card_exit_pending {
+            return;
+        }
+        let now = Instant::now();
+        let from = self.card_reveal_at(now);
+        self.card_visible = true;
+        self.set_card_click_through(false);
+        self.set_card_hook(true);
+        self.card_anim = Some(CardAnim::new(from, true, now));
         self.render_card();
+        if !self.card_visible {
+            // render_card failed and already started closing the card.
+            return;
+        }
+        if !self.arm_one_shot(TIMER_CARD_ANIM, CARD_ANIM_FRAME_MS) {
+            self.finish_card_animation_now();
+        }
+    }
+
+    /// Toggles `WS_EX_TRANSPARENT` on the card window. While fading out, clicks pass through so a
+    /// dismissing panel never swallows a quick follow-up click; opening clears it again.
+    fn set_card_click_through(&self, on: bool) {
+        if self.card.0.is_null() {
+            return;
+        }
+        unsafe {
+            let flag = WS_EX_TRANSPARENT.0 as isize;
+            let ex = GetWindowLongPtrW(self.card, GWL_EXSTYLE);
+            let next = if on { ex | flag } else { ex & !flag };
+            if next != ex {
+                let _ = SetWindowLongPtrW(self.card, GWL_EXSTYLE, next);
+            }
+        }
+    }
+
+    /// Pushes the cached card frame at `reveal` (0..1): opacity is applied with
+    /// `SourceConstantAlpha` and the window is moved toward the tray icon as it fades.
+    fn push_card_frame(&mut self, reveal: f32) -> bool {
+        let Some(anchor) = self.card_anchor else {
+            return false;
+        };
+        let (w, h) = self.card_size;
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let (target_x, target_y) = card_origin(
+            anchor.center2,
+            anchor.top,
+            anchor.bottom,
+            w,
+            h,
+            self.card_scale,
+        );
+        let (x, y) = card_anim_pos(target_x, target_y, h, anchor, self.card_scale, reveal);
+        let alpha = (reveal.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let Some(frame) = self.card_frame.as_ref() else {
+            return false;
+        };
+        push_layered(self.card, frame, Some((x, y)), alpha);
+        self.card_pos = (x, y);
+        true
+    }
+
+    /// Snaps the running transition to its end: finish opening at full opacity, or finish closing
+    /// by hiding the window. Used when the frame timer cannot run and on the final tick.
+    fn finish_card_animation_now(&mut self) {
+        let Some(anim) = self.card_anim.take() else {
+            return;
+        };
+        self.stop_card_anim_timer();
+        if anim.opening {
+            if self.card_visible {
+                self.push_card_frame(1.0);
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.card,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.card, SW_SHOWNOACTIVATE);
+                }
+            }
+        } else {
+            self.finish_hide_card();
+        }
+    }
+
+    fn tick_card_animation(&mut self) {
+        let Some(anim) = self.card_anim else {
+            self.stop_card_anim_timer();
+            if self.card_exit_pending && !self.card_exit_close_posted {
+                // The queue was full when the exit fade finished; retry posting WM_CLOSE.
+                self.finish_hide_card();
+            }
+            return;
+        };
+        let now = Instant::now();
+        if now.saturating_duration_since(anim.started) >= anim.duration {
+            self.finish_card_animation_now();
+            return;
+        }
+        // Windows' default ~15.6 ms timer is close to a 60 Hz frame; time-based progress keeps
+        // delayed ticks from stretching the motion.
+        self.push_card_frame(anim.value_at(now));
     }
 
     fn card_contains(&self, x: i32, y: i32) -> bool {
@@ -1528,6 +1737,9 @@ impl App {
     /// The card is opened by clicking the notification icon. A low-level mouse hook dismisses it
     /// when a press lands outside both the card and the tray icon.
     fn card_mouse(&mut self, x: i32, y: i32) {
+        if !self.card_visible {
+            return;
+        }
         let hover = self
             .card_buttons
             .iter()
@@ -1580,14 +1792,12 @@ impl App {
             }
             CardButton::Exit => {
                 logging::info("card button: exit");
-                self.hide_card();
+                // Remove the tray icon immediately so the exiting app cannot be reopened, then
+                // let the card fade out; finish_hide_card closes the main window through the
+                // normal message path afterwards.
                 self.remove_tray();
-                // Close the main window through the normal message path instead of terminating
-                // the process abruptly, so WM_DESTROY can run shutdown and the message loop can
-                // drop the app state cleanly.
-                unsafe {
-                    let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                self.card_exit_pending = true;
+                self.hide_card();
             }
         }
     }
@@ -1625,6 +1835,9 @@ impl App {
     }
 
     fn render_card(&mut self) {
+        if !self.card_visible {
+            return;
+        }
         let missing_device = match self.card_key.as_deref() {
             Some(key) => !self.devices.contains_key(key),
             None => true,
@@ -1651,7 +1864,13 @@ impl App {
                 switch_pos,
             )
         };
-        if self.card_visible && self.card_sig == sig {
+        if self.card_sig == sig && self.card_frame.is_some() {
+            if self.card_anim.is_some() {
+                // The content did not change but a transition is running (for example a layout
+                // change re-anchored an opening card): re-push the cached frame at the new origin.
+                let reveal = self.card_reveal_at(Instant::now());
+                self.push_card_frame(reveal);
+            }
             if !unsafe { IsWindowVisible(self.card).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.card, SW_SHOWNOACTIVATE);
@@ -1659,10 +1878,10 @@ impl App {
             }
             return;
         }
-        let Some(anchor) = self.card_anchor else {
+        if self.card_anchor.is_none() {
             self.hide_card();
             return;
-        };
+        }
         let (card_pct, card_small) = {
             let Some(f) = self.fonts.as_ref() else {
                 self.hide_card();
@@ -1835,11 +2054,10 @@ impl App {
             ));
         }
 
-        let (x, y) = card_origin(anchor.center2, anchor.top, anchor.bottom, w, h, scale);
-        let was_visible = self.card_visible;
-        self.card_pos = (x, y);
         self.card_size = (w, h);
-        push_layered(self.card, &canvas, Some((x, y)));
+        self.card_frame = Some(canvas);
+        let reveal = self.card_reveal_at(Instant::now());
+        self.push_card_frame(reveal);
         unsafe {
             let _ = SetWindowPos(
                 self.card,
@@ -1852,15 +2070,11 @@ impl App {
             );
             let _ = ShowWindow(self.card, SW_SHOWNOACTIVATE);
         }
-        if !was_visible {
-            self.set_card_hook(true);
-        }
         self.card_sig = sig;
-        self.card_visible = true;
     }
 
     fn position_card(&mut self) {
-        if !self.card_visible || self.card_size.0 == 0 {
+        if !self.card_visible || self.card_anim.is_some() || self.card_size.0 == 0 {
             return;
         }
         let Some(anchor) = self.card_anchor else {
@@ -1925,31 +2139,95 @@ impl App {
         }
     }
 
-    fn hide_card(&mut self) {
-        if self.card_visible {
-            logging::info("hiding card window");
-        }
-        self.set_card_hook(false);
+    /// Tears down the card after the close transition (or immediately during shutdown). Input
+    /// state is already cleared when a close begins; the cached frame, anchor and size stay alive
+    /// while fading so the transition can keep pushing frames.
+    fn finish_hide_card(&mut self) {
+        self.stop_card_anim_timer();
+        self.stop_switch_timer();
         unsafe {
-            if self.card_visible {
+            if !self.card.0.is_null() {
                 let _ = ShowWindow(self.card, SW_HIDE);
             }
         }
-        self.stop_switch_timer();
+        self.card_anim = None;
+        self.card_frame = None;
         self.card_visible = false;
         self.card_key = None;
         self.card_button_hover = None;
         self.card_buttons.clear();
         self.card_anchor = None;
         self.card_scale = 1.0;
+        self.card_pos = (0, 0);
+        self.card_size = (0, 0);
+        self.card_sig = 0;
         self.autostart_toggle_pending = None;
         self.switch_anim = None;
         self.switch_initialized = false;
+        self.set_card_hook(false);
+        if self.card_exit_pending && !self.card_exit_close_posted {
+            // Finish the Exit button's normal shutdown path once the fade has played. Keep
+            // `card_exit_pending` set until `shutdown()`: messages already queued ahead of
+            // WM_CLOSE are dispatched first and must still see the exit guard. If the Win32
+            // queue is full, `post_or_defer` parks WM_CLOSE in the in-process overflow queue,
+            // which the message loop drains directly as soon as this handler returns.
+            if post_or_defer(self.main, WM_CLOSE, WPARAM(0), LPARAM(0)) {
+                self.card_exit_close_posted = true;
+            } else if !self.arm_one_shot(TIMER_CARD_ANIM, CARD_ANIM_FRAME_MS) {
+                // Last resort if the main window is gone and the retry timer is unavailable:
+                // leave the message loop instead of stranding an invisible process with no tray.
+                logging::error("failed to post WM_CLOSE or arm exit retry timer; quitting");
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
+    }
+
+    /// Dismisses the card with a fade/slide-out. The card becomes logically hidden immediately
+    /// (no hover, clicks, hook or refreshes), while the window stays on screen for the transition.
+    fn hide_card(&mut self) {
+        // A close already in flight owns the teardown; extra dismiss requests are no-ops.
+        if self.card_anim.is_some_and(|anim| !anim.opening) {
+            return;
+        }
+        let on_screen = self.card_visible || self.card_anim.is_some() || self.card_frame.is_some();
+        if on_screen {
+            logging::info("hiding card window");
+        }
+        let now = Instant::now();
+        let from = self.card_reveal_at(now);
+        if !on_screen || from <= 0.0 {
+            self.finish_hide_card();
+            return;
+        }
+        self.card_visible = false;
+        self.card_key = None;
+        self.card_button_hover = None;
+        self.card_buttons.clear();
+        self.autostart_toggle_pending = None;
+        self.set_card_hook(false);
+        self.set_card_click_through(true);
+        self.stop_switch_timer();
+        self.switch_anim = None;
+        self.switch_initialized = false;
+        self.card_anim = Some(CardAnim::new(from, false, now));
+        if !self.arm_one_shot(TIMER_CARD_ANIM, CARD_ANIM_FRAME_MS) {
+            self.finish_card_animation_now();
+        }
     }
 
     fn shutdown(&mut self) {
         logging::info("shutting down");
-        self.hide_card();
+        if self.card_visible || self.card_anim.is_some() {
+            logging::info("hiding card window");
+        }
+        // The process is leaving its message loop; anything still parked for deferred delivery
+        // targets the closing session and must not run after teardown.
+        clear_deferred_messages();
+        self.card_exit_pending = false;
+        self.card_exit_close_posted = false;
+        self.finish_hide_card();
         self.remove_tray();
     }
 }
@@ -2099,10 +2377,40 @@ fn card_origin(
     h: i32,
     scale: f32,
 ) -> (i32, i32) {
-    let gap = (8.0 * scale).round() as i32;
+    // Same logical distance as the slide so the reveal=0 frame touches, but never overlaps, the
+    // tray icon edge.
+    let gap = (CARD_SLIDE_PX * scale).round() as i32;
     let pad = (8.0 * scale).round() as i32;
     let work = monitor_work_area(center2.div_euclid(2), anchor_top);
     anchored_popup_origin(center2, anchor_top, anchor_bottom, w, h, gap, work, pad)
+}
+
+/// Full signed slide distance in pixels. While hidden, the card sits toward the tray icon: below
+/// its resting spot when it opens above the icon (positive), above it when the icon is on a top
+/// taskbar (negative).
+fn card_slide_px(target_y: i32, h: i32, anchor: CardAnchor, scale: f32) -> i32 {
+    let dist = (CARD_SLIDE_PX * scale).round().max(0.0) as i32;
+    let card_center2 = target_y * 2 + h;
+    let anchor_center2 = anchor.top + anchor.bottom;
+    if card_center2 <= anchor_center2 {
+        dist
+    } else {
+        -dist
+    }
+}
+
+/// Screen position of the card during its reveal transition; `reveal` 1.0 is the resting spot.
+fn card_anim_pos(
+    target_x: i32,
+    target_y: i32,
+    h: i32,
+    anchor: CardAnchor,
+    scale: f32,
+    reveal: f32,
+) -> (i32, i32) {
+    let hidden = card_slide_px(target_y, h, anchor, scale) as f32;
+    let offset = (hidden * (1.0 - reveal.clamp(0.0, 1.0))).round() as i32;
+    (target_x, target_y + offset)
 }
 
 // ---- notification-area icon drawing ------------------------------------------------------------
@@ -2736,7 +3044,7 @@ fn make_font(px: i32, weight: i32, face: &str, fallback: &str) -> HFONT {
     HFONT::default()
 }
 
-fn push_layered(hwnd: HWND, canvas: &Canvas, at: Option<(i32, i32)>) {
+fn push_layered(hwnd: HWND, canvas: &Canvas, at: Option<(i32, i32)>, alpha: u8) {
     if hwnd.0.is_null() || canvas.w <= 0 || canvas.h <= 0 {
         return;
     }
@@ -2779,13 +3087,16 @@ fn push_layered(hwnd: HWND, canvas: &Canvas, at: Option<(i32, i32)>) {
                     };
                     let at = at.map(|(x, y)| POINT { x, y });
                     let at = at.as_ref().map(|p| p as *const POINT);
-                    // Push a step fainter first: the compositor can otherwise keep an unchanged
-                    // layered window blank after Explorer redraws the taskbar.
-                    for alpha in [254u8, 255] {
+                    // Push a step fainter first when fully opaque: the compositor can otherwise
+                    // keep an unchanged layered window blank after Explorer redraws the taskbar.
+                    // Transition frames already differ every tick, so one update each is enough
+                    // there (the final frame reaches alpha 255 and gets the double push again).
+                    let alphas: &[u8] = if alpha == 255 { &[254, 255] } else { &[alpha] };
+                    for &a in alphas {
                         let bf = BLENDFUNCTION {
                             BlendOp: AC_SRC_OVER as u8,
                             BlendFlags: 0,
-                            SourceConstantAlpha: alpha,
+                            SourceConstantAlpha: a,
                             AlphaFormat: AC_SRC_ALPHA as u8,
                         };
                         let _ = UpdateLayeredWindow(
@@ -2817,10 +3128,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
         if app_is_borrowed() {
             // A nested message arrived while an outer window procedure is still borrowing App.
-            // Re-post state-changing notifications instead of dropping them; they will run as
-            // normal queued messages once the outer call has returned.
+            // Re-post state-changing notifications instead of dropping them; if Win32 refuses
+            // the post (a full message queue), `post_or_defer` keeps them in the in-process
+            // overflow queue that the message loop drains once the outer call has returned.
             if let Some(deferred_lp) = deferred_main_lparam(msg, lp, taskbar_created) {
-                let _ = PostMessageW(Some(hwnd), msg, wp, deferred_lp);
+                let _ = post_or_defer(hwnd, msg, wp, deferred_lp);
                 return LRESULT(0);
             }
         }
@@ -2881,6 +3193,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             a.start_poll(false);
                         }
                         TIMER_SWITCH_ANIM => a.tick_switch_animation(),
+                        TIMER_CARD_ANIM => a.tick_card_animation(),
                         TIMER_HID_RETRY => {
                             let _ = KillTimer(Some(hwnd), TIMER_HID_RETRY);
                             a.start_poll(false);
@@ -3006,7 +3319,8 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             )
         {
             // Card clicks/hover arrived re-entrantly; queue them instead of losing a click.
-            let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+            // A full Win32 queue falls back to the in-process overflow FIFO.
+            let _ = post_or_defer(hwnd, msg, wp, lp);
             return LRESULT(0);
         }
         match msg {
@@ -3079,7 +3393,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if !a.card_visible || in_card || in_tray {
                         return;
                     }
-                    let _ = PostMessageW(Some(a.main), WM_DISMISS_CARD, WPARAM(0), LPARAM(0));
+                    // If the queue is full, the dismissal waits in the overflow FIFO instead of
+                    // being dropped, and the main loop delivers it after the current dispatch.
+                    let _ = post_or_defer(a.main, WM_DISMISS_CARD, WPARAM(0), LPARAM(0));
                 });
             }
         }
@@ -3089,10 +3405,99 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Messages the UI thread could not hand to `PostMessageW` (normally because the Win32
+    /// message queue is full). Only touched by the UI thread; drained between dispatches.
+    static DEFERRED_MESSAGES: RefCell<VecDeque<PendingMessage>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingMessage {
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
 }
 
 fn app_is_borrowed() -> bool {
     APP.with(|cell| cell.try_borrow().is_err())
+}
+
+fn defer_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    DEFERRED_MESSAGES.with(|queue| {
+        queue
+            .borrow_mut()
+            .push_back(PendingMessage { hwnd, msg, wp, lp });
+    });
+}
+
+/// Posts a message to a window on this thread. If `PostMessageW` fails, the message is kept in
+/// the thread-local overflow FIFO as long as the destination window still exists, so a full
+/// 10,000-message Win32 queue cannot drop it. The main loop drains the FIFO directly with
+/// `SendMessageW` between dispatches. Returns false only when the window is already gone.
+fn post_or_defer(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    if hwnd.0.is_null() {
+        // `PostMessageW(NULL, ...)` would post a thread message rather than target a window.
+        return false;
+    }
+    if unsafe { PostMessageW(Some(hwnd), msg, wp, lp) }.is_ok() {
+        return true;
+    }
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    logging::warn(&format!(
+        "Win32 message queue rejected msg=0x{msg:04X} (wparam=0x{:X}, lparam=0x{:X}); deferring for direct delivery",
+        wp.0, lp.0
+    ));
+    defer_message(hwnd, msg, wp, lp);
+    true
+}
+
+fn take_deferred_message() -> Option<PendingMessage> {
+    DEFERRED_MESSAGES.with(|queue| queue.borrow_mut().pop_front())
+}
+
+fn clear_deferred_messages() {
+    DEFERRED_MESSAGES.with(|queue| queue.borrow_mut().clear());
+}
+
+/// Drains `take` in FIFO order, skipping messages whose window disappeared before delivery.
+/// `take` returns without holding a borrow while `deliver` runs, so a window procedure invoked
+/// by `deliver` can defer further messages and have them drained by the same loop.
+fn drain_pending_messages(
+    mut take: impl FnMut() -> Option<PendingMessage>,
+    mut is_window: impl FnMut(HWND) -> bool,
+    mut deliver: impl FnMut(PendingMessage),
+) {
+    while let Some(message) = take() {
+        if is_window(message.hwnd) {
+            deliver(message);
+        }
+    }
+}
+
+fn drain_deferred_messages() {
+    drain_pending_messages(
+        take_deferred_message,
+        |hwnd| !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+        |message| {
+            logging::info(&format!(
+                "delivering deferred msg=0x{:04X} directly",
+                message.msg
+            ));
+            // We are between dispatches, so App is not borrowed; SendMessageW runs the proper
+            // window procedure synchronously without needing another message-queue slot.
+            unsafe {
+                let _ = SendMessageW(
+                    message.hwnd,
+                    message.msg,
+                    Some(message.wp),
+                    Some(message.lp),
+                );
+            }
+        },
+    );
 }
 
 /// Returns the lParam to use when re-posting a main-window message that arrived while App was
@@ -3119,7 +3524,8 @@ fn deferred_main_lparam(msg: u32, lp: LPARAM, taskbar_created: u32) -> Option<LP
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     // Window procedures can re-enter while a nested Win32 call dispatches messages. Ignore such
     // nested events instead of panicking on an already-borrowed RefCell; state-changing messages
-    // are re-posted by the window procedures before reaching this fallback.
+    // are posted or deferred by the window procedures before reaching this fallback, then drained
+    // by the message loop once the outer handler returns.
     APP.with(|cell| {
         cell.try_borrow_mut()
             .ok()
@@ -3266,6 +3672,10 @@ fn main() -> ExitCode {
         let mut msg = MSG::default();
         let mut exit = ExitCode::SUCCESS;
         loop {
+            // Deliver anything `post_or_defer` parked because the Win32 queue was full. This runs
+            // between dispatches (App is not borrowed), so direct delivery cannot re-enter a
+            // partially updated state and does not depend on queue capacity.
+            drain_deferred_messages();
             let result = GetMessageW(&mut msg, None, 0, 0);
             if result.0 == 0 {
                 break;
@@ -3297,16 +3707,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP, AUTOSTART_STUCK_AFTER, App, AutostartQuery, CardAnchor, CardLayout, Mask,
-        POLL_STUCK_AFTER, Tracked, TrayCall, TrayKey, WM_AUTOSTART_DONE, WM_AUTOSTART_SET_DONE,
-        WM_DEVICECHANGE_MSG, WM_DISMISS_CARD, WM_DISPLAYCHANGE, WM_POLL_DONE,
-        WM_POWERBROADCAST_MSG, WM_SETTINGCHANGE, WM_TIMER, WM_TRAY, app_is_borrowed, centered_x,
-        deferred_main_lparam, icon_mask_bits, mouse_pos, reconcile_tray, scale_for_dpi, tip_field,
-        tray_band, tray_event, tray_render_size, tray_retry_delay_ms, watchdog_ms,
+        APP, AUTOSTART_STUCK_AFTER, App, AutostartQuery, CARD_CLOSE_MS, CARD_OPEN_MS, Canvas,
+        CardAnchor, CardAnim, CardButton, CardLayout, Mask, POLL_STUCK_AFTER, PendingMessage,
+        Tracked, TrayCall, TrayKey, WM_AUTOSTART_DONE, WM_AUTOSTART_SET_DONE, WM_DEVICECHANGE_MSG,
+        WM_DISMISS_CARD, WM_DISPLAYCHANGE, WM_POLL_DONE, WM_POWERBROADCAST_MSG, WM_SETTINGCHANGE,
+        WM_TIMER, WM_TRAY, app_is_borrowed, card_anim_pos, card_signature, card_slide_px,
+        centered_x, clear_deferred_messages, defer_message, deferred_main_lparam,
+        drain_pending_messages, icon_mask_bits, mouse_pos, post_or_defer, reconcile_tray,
+        scale_for_dpi, take_deferred_message, tip_field, tray_band, tray_event, tray_render_size,
+        tray_retry_delay_ms, watchdog_ms,
     };
     use battery::device::DeviceStatus;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIN_POPUPCLOSE, NIN_POPUPOPEN,
     };
@@ -3914,5 +4329,507 @@ mod tests {
             drop(guard);
             assert!(!app_is_borrowed());
         });
+    }
+
+    fn pending_message(hwnd: usize, msg: u32, wp: usize, lp: isize) -> PendingMessage {
+        PendingMessage {
+            hwnd: HWND(std::ptr::without_provenance_mut(hwnd)),
+            msg,
+            wp: WPARAM(wp),
+            lp: LPARAM(lp),
+        }
+    }
+
+    #[test]
+    fn deferred_overflow_drains_in_fifo_order_and_skips_destroyed_windows() {
+        let live = pending_message(1, 0, 0, 0).hwnd;
+        let pending = RefCell::new(VecDeque::from([
+            pending_message(1, 0x101, 1, 11),
+            pending_message(2, 0x202, 2, 22),
+            pending_message(1, 0x303, 3, 33),
+        ]));
+        let delivered = RefCell::new(Vec::new());
+        drain_pending_messages(
+            || pending.borrow_mut().pop_front(),
+            |hwnd| hwnd == live,
+            |message| {
+                delivered
+                    .borrow_mut()
+                    .push((message.msg, message.wp.0, message.lp.0));
+            },
+        );
+        assert_eq!(
+            delivered.borrow().as_slice(),
+            &[(0x101, 1, 11), (0x303, 3, 33)]
+        );
+        assert!(pending.borrow().is_empty());
+    }
+
+    #[test]
+    fn deferred_drain_delivers_messages_deferred_while_delivering() {
+        let pending = RefCell::new(VecDeque::from([pending_message(1, 0x101, 1, 11)]));
+        let delivered = RefCell::new(Vec::new());
+        drain_pending_messages(
+            || pending.borrow_mut().pop_front(),
+            |_| true,
+            |message| {
+                delivered.borrow_mut().push(message.msg);
+                if message.msg == 0x101 {
+                    pending
+                        .borrow_mut()
+                        .push_back(pending_message(1, 0x202, 2, 22));
+                }
+            },
+        );
+        assert_eq!(delivered.borrow().as_slice(), &[0x101, 0x202]);
+        assert!(pending.borrow().is_empty());
+    }
+
+    #[test]
+    fn deferred_messages_preserve_payloads_and_clear_without_leaking() {
+        let first = pending_message(1, 0x101, 7, 9);
+        let second = pending_message(2, 0x202, 8, 10);
+        defer_message(first.hwnd, first.msg, first.wp, first.lp);
+        defer_message(second.hwnd, second.msg, second.wp, second.lp);
+        assert_eq!(take_deferred_message(), Some(first));
+        assert_eq!(take_deferred_message(), Some(second));
+        assert_eq!(take_deferred_message(), None);
+
+        defer_message(first.hwnd, first.msg, first.wp, first.lp);
+        clear_deferred_messages();
+        assert_eq!(take_deferred_message(), None);
+    }
+
+    #[test]
+    fn post_or_defer_does_not_enqueue_messages_for_a_dead_window() {
+        assert!(!post_or_defer(
+            HWND::default(),
+            WM_TRAY,
+            WPARAM(0),
+            LPARAM(0)
+        ));
+        // Odd handle values are never valid Win32 window handles; PostMessageW fails and
+        // IsWindow must reject it instead of parking the message in the overflow FIFO.
+        let invalid = HWND(std::ptr::without_provenance_mut(1usize));
+        assert!(!post_or_defer(invalid, WM_TRAY, WPARAM(0), LPARAM(0)));
+        assert_eq!(take_deferred_message(), None);
+    }
+
+    #[test]
+    fn card_transition_eases_and_scales_duration_for_interruptions() {
+        let start = Instant::now();
+        let open = CardAnim::new(0.0, true, start);
+        assert_eq!(open.duration, Duration::from_millis(CARD_OPEN_MS as u64));
+        assert_eq!(open.value_at(start), 0.0);
+        let open_half = open.value_at(start + Duration::from_millis((CARD_OPEN_MS / 2) as u64));
+        assert!((open_half - 0.875).abs() < 1e-4);
+        let open_end = start + Duration::from_millis(CARD_OPEN_MS as u64);
+        assert_eq!(open.value_at(open_end), 1.0);
+
+        let close = CardAnim::new(1.0, false, start);
+        assert_eq!(close.duration, Duration::from_millis(CARD_CLOSE_MS as u64));
+        assert_eq!(close.value_at(start), 1.0);
+        let close_half = close.value_at(start + Duration::from_millis((CARD_CLOSE_MS / 2) as u64));
+        assert!((close_half - 0.25).abs() < 1e-4);
+        let close_end = start + Duration::from_millis(CARD_CLOSE_MS as u64);
+        assert_eq!(close.value_at(close_end), 0.0);
+
+        // Reversing midway starts from the current frame and shortens the duration in proportion
+        // to the remaining distance, so the interruption neither jumps nor drags.
+        let reverse = CardAnim::new(0.6, false, start);
+        assert_eq!(reverse.value_at(start), 0.6);
+        let expected_ms = (CARD_CLOSE_MS as f32 * 0.6).round() as u64;
+        assert_eq!(reverse.duration, Duration::from_millis(expected_ms));
+        assert_eq!(
+            reverse.value_at(start + Duration::from_millis(expected_ms)),
+            0.0
+        );
+
+        // Reversing mid-open (0.875 at halfway) to closing scales from that frame with the
+        // quadratic close ease over the remaining 87.5% distance.
+        let reverse_from_open = CardAnim::new(open_half, false, start);
+        assert_eq!(reverse_from_open.from, open_half);
+        assert_eq!(reverse_from_open.duration, Duration::from_millis(140));
+        assert_eq!(reverse_from_open.value_at(start), open_half);
+        let reverse_from_open_half = reverse_from_open.value_at(start + Duration::from_millis(70));
+        assert!((reverse_from_open_half - 0.21875).abs() < 1e-4);
+        assert_eq!(
+            reverse_from_open.value_at(start + Duration::from_millis(140)),
+            0.0
+        );
+
+        // Reopening mid-close (0.5) uses the cubic open ease over the remaining half distance.
+        let reopen = CardAnim::new(0.5, true, start);
+        assert_eq!(reopen.duration, Duration::from_millis(110));
+        assert_eq!(reopen.value_at(start), 0.5);
+        let reopen_half = reopen.value_at(start + Duration::from_millis(55));
+        assert!((reopen_half - 0.9375).abs() < 1e-4);
+        assert_eq!(reopen.value_at(start + Duration::from_millis(110)), 1.0);
+
+        // Out-of-range starts clamp and already-reached targets keep a 1 ms minimum duration.
+        assert_eq!(CardAnim::new(-1.0, true, start).from, 0.0);
+        assert_eq!(CardAnim::new(2.0, false, start).from, 1.0);
+        assert_eq!(
+            CardAnim::new(1.0, true, start).duration,
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            CardAnim::new(0.0, false, start).duration,
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn card_transition_slides_out_of_the_tray_side() {
+        let above = CardAnchor {
+            center2: 2400,
+            top: 1500,
+            bottom: 1548,
+        };
+        // Resting above the icon: the hidden card sits lower, toward the icon, and rises in.
+        // At 150% DPI the 8 logical px slide is 12 px, matching the 12 px resting gap.
+        assert_eq!(card_slide_px(1200, 168, above, 1.5), 12);
+        assert_eq!(
+            card_anim_pos(1000, 1200, 168, above, 1.5, 0.0),
+            (1000, 1212)
+        );
+        assert_eq!(
+            card_anim_pos(1000, 1200, 168, above, 1.5, 0.5),
+            (1000, 1206)
+        );
+        assert_eq!(
+            card_anim_pos(1000, 1200, 168, above, 1.5, 1.0),
+            (1000, 1200)
+        );
+        let resting_y = above.top - 168 - 12;
+        let (_, hidden_y) = card_anim_pos(1000, resting_y, 168, above, 1.5, 0.0);
+        assert_eq!(hidden_y + 168, above.top);
+
+        // Top taskbar: the card rests below the icon, so its hidden spot is higher up.
+        let below = CardAnchor {
+            center2: 2400,
+            top: 0,
+            bottom: 48,
+        };
+        assert_eq!(card_slide_px(120, 168, below, 1.5), -12);
+        assert_eq!(card_anim_pos(1000, 120, 168, below, 1.5, 0.0), (1000, 108));
+        assert_eq!(card_anim_pos(1000, 120, 168, below, 1.5, 1.0), (1000, 120));
+        let resting_below_y = below.bottom + 12;
+        let (_, hidden_below_y) = card_anim_pos(1000, resting_below_y, 168, below, 1.5, 0.0);
+        assert_eq!(hidden_below_y, below.bottom);
+    }
+
+    #[test]
+    fn exit_fade_does_not_resync_the_tray_icon() {
+        // Exit removes the icon before the card fades. A poll/layout update arriving before
+        // WM_CLOSE must leave the tray state untouched instead of flashing the icon back in.
+        let mut app = App::new(HWND::default(), HWND::default());
+        let key = TrayKey {
+            band: 0,
+            connected: false,
+            size: 32,
+        };
+        let rect = RECT {
+            left: 10,
+            top: 10,
+            right: 50,
+            bottom: 50,
+        };
+        app.tray_added = true;
+        app.tray_key = Some(key.clone());
+        app.tray_retry_attempts = 2;
+        app.tray_rect = rect;
+        app.card_exit_pending = true;
+
+        app.sync_tray();
+
+        assert!(app.tray_added);
+        assert_eq!(app.tray_key, Some(key));
+        assert_eq!(app.tray_retry_attempts, 2);
+        assert!(app.tray_icon.0.is_null());
+        assert_eq!(app.tray_rect, rect);
+
+        // Also verify the realistic post-remove state stays empty.
+        app.tray_added = false;
+        app.tray_key = None;
+        app.tray_retry_attempts = 0;
+        app.tray_rect = RECT::default();
+        app.sync_tray();
+
+        assert!(!app.tray_added);
+        assert!(app.tray_icon.0.is_null());
+        assert!(app.tray_key.is_none());
+        assert_eq!(app.tray_retry_attempts, 0);
+        assert_eq!(app.tray_rect, RECT::default());
+    }
+
+    #[test]
+    fn exit_button_removes_tray_and_starts_exit_fade() {
+        let mut app = App::new(HWND::default(), HWND::default());
+        app.tray_added = true;
+        app.tray_key = Some(TrayKey {
+            band: 0,
+            connected: false,
+            size: 32,
+        });
+        app.tray_retry_attempts = 2;
+        app.tray_rect = RECT {
+            left: 10,
+            top: 10,
+            right: 50,
+            bottom: 50,
+        };
+        app.card_visible = true;
+        app.card_key = Some("k".into());
+        app.card_anchor = Some(CardAnchor {
+            center2: 240,
+            top: 100,
+            bottom: 148,
+        });
+        app.card_size = (300, 112);
+        app.card_pos = (100, 100);
+        app.card_frame = Some(Canvas::new(1, 1));
+        app.card_buttons.push((
+            CardButton::Exit,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        ));
+
+        app.card_click(5, 5);
+
+        assert_eq!(app.card_key, None);
+        assert!(!app.card_visible);
+        assert!(app.card_buttons.is_empty());
+        assert!(!app.tray_added);
+        assert!(app.tray_key.is_none());
+        assert!(app.tray_icon.0.is_null());
+        assert_eq!(app.tray_retry_attempts, 0);
+        assert_eq!(app.tray_rect, RECT::default());
+        assert!(app.card_exit_pending);
+        assert!(!app.card_exit_close_posted);
+        // With a null HWND SetTimer still creates a thread timer, so the logical hide started and
+        // the closing fade keeps the cached frame/anchor until its final tick.
+        let anim = app.card_anim.expect("closing fade must be in flight");
+        assert!(!anim.opening);
+        assert!(app.card_frame.is_some());
+        assert!(app.card_anchor.is_some());
+    }
+
+    #[test]
+    fn exit_retry_tick_finishes_hiding_and_keeps_the_exit_guard() {
+        let mut app = App::new(HWND::default(), HWND::default());
+        app.card_exit_pending = true;
+        app.card_exit_close_posted = false;
+        app.card_visible = false;
+        app.card_key = Some("k".into());
+        app.card_anchor = Some(CardAnchor {
+            center2: 240,
+            top: 100,
+            bottom: 148,
+        });
+        app.card_scale = 1.5;
+        app.card_size = (450, 168);
+        app.card_pos = (100, 100);
+        app.card_frame = Some(Canvas::new(1, 1));
+
+        app.tick_card_animation();
+
+        assert!(!app.card_visible);
+        assert!(app.card_key.is_none());
+        assert!(app.card_frame.is_none());
+        assert_eq!(app.card_anchor, None);
+        assert_eq!(app.card_scale, 1.0);
+        assert_eq!(app.card_size, (0, 0));
+        assert_eq!(app.card_pos, (0, 0));
+        assert!(app.card_exit_pending);
+    }
+
+    #[test]
+    fn exit_guard_survives_the_finished_fade_until_shutdown() {
+        // Once the fade finishes, WM_CLOSE sits behind whatever was already queued. Those earlier
+        // messages must still be blocked from recreating the tray icon or reopening the card.
+        let mut app = App::new(HWND::default(), HWND::default());
+        app.order = vec!["k".into()];
+        app.devices.insert("k".into(), tracked("k", true, 50));
+        app.active = Some("k".into());
+        app.card_visible = true;
+        app.card_key = Some("k".into());
+        app.card_anchor = Some(CardAnchor {
+            center2: 240,
+            top: 100,
+            bottom: 148,
+        });
+        app.card_scale = 1.5;
+        app.card_size = (450, 168);
+        app.card_pos = (100, 100);
+        app.card_sig = 42;
+        app.card_frame = Some(Canvas::new(1, 1));
+        app.card_buttons.push((
+            CardButton::Exit,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        ));
+        app.card_button_hover = Some(CardButton::Exit);
+        app.switch_initialized = true;
+        app.switch_pos = 1.0;
+        app.autostart_toggle_pending = Some(true);
+        app.card_exit_pending = true;
+        app.card_exit_close_posted = true;
+
+        app.finish_hide_card();
+        assert!(app.card_exit_pending);
+        assert!(app.card_exit_close_posted);
+        assert!(!app.card_visible);
+        assert!(app.card_key.is_none());
+        assert!(app.card_frame.is_none());
+        assert!(app.card_anim.is_none());
+        assert!(app.card_buttons.is_empty());
+        assert_eq!(app.card_button_hover, None);
+        assert_eq!(app.card_anchor, None);
+        assert_eq!(app.card_scale, 1.0);
+        assert_eq!(app.card_pos, (0, 0));
+        assert_eq!(app.card_size, (0, 0));
+        assert_eq!(app.card_sig, 0);
+        assert_eq!(app.autostart_toggle_pending, None);
+        assert!(app.switch_anim.is_none());
+        assert!(!app.switch_initialized);
+
+        // A poll/layout update queued ahead of WM_CLOSE must not re-add the tray icon.
+        app.sync_tray();
+        assert!(!app.tray_added);
+        assert!(app.tray_icon.0.is_null());
+        assert!(app.tray_key.is_none());
+        assert_eq!(app.tray_retry_attempts, 0);
+
+        // A queued tray click must not reopen the card even though a device is available.
+        app.toggle_card();
+        assert!(!app.card_visible);
+        assert!(app.card_key.is_none());
+        assert!(app.card_anim.is_none());
+        assert!(app.fonts.is_none());
+
+        // open_card() itself must also refuse to show a card after the exit fade. Seed a state
+        // that would otherwise take the cached-frame open path successfully.
+        let status = app.devices["k"].status.clone();
+        app.card_key = Some("k".into());
+        app.card_anchor = Some(CardAnchor {
+            center2: 240,
+            top: 100,
+            bottom: 148,
+        });
+        app.card_scale = 1.0;
+        app.card_size = (300, 112);
+        app.card_pos = (10, 20);
+        app.card_frame = Some(Canvas::new(1, 1));
+        app.switch_initialized = true;
+        app.switch_pos = 0.0;
+        app.card_sig = card_signature(&status, 1.0, None, 0.0);
+        app.open_card();
+        assert!(!app.card_visible);
+        assert!(app.card_anim.is_none());
+        assert_eq!(app.card_pos, (10, 20));
+
+        app.shutdown();
+        assert!(!app.card_exit_pending);
+        assert!(!app.card_exit_close_posted);
+    }
+
+    #[test]
+    fn card_reveal_and_hit_testing_follow_logical_visibility() {
+        let mut app = App::new(HWND::default(), HWND::default());
+        let now = Instant::now();
+        app.card_pos = (100, 200);
+        app.card_size = (300, 112);
+
+        // No animation: reveal follows the logical visibility flag.
+        assert_eq!(app.card_reveal_at(now), 0.0);
+        assert!(!app.card_contains(1, 1));
+        assert!(!app.card_contains_screen(110, 210));
+
+        // During a close fade the geometry stays populated for rendering, but hit testing must
+        // still be off because the card is logically hidden.
+        let closing = CardAnim::new(0.75, false, now);
+        app.card_anim = Some(closing);
+        assert!((app.card_reveal_at(now) - 0.75).abs() < 1e-6);
+        assert!(!app.card_contains(1, 1));
+        assert!(!app.card_contains_screen(110, 210));
+        assert!(!app.card_contains(300, 0));
+        assert!(!app.card_contains_screen(400, 200));
+
+        // Once logically visible (without animation) the same geometry is interactive.
+        app.card_anim = None;
+        app.card_visible = true;
+        assert_eq!(app.card_reveal_at(now), 1.0);
+        assert!(app.card_contains(0, 0));
+        assert!(app.card_contains(299, 111));
+        assert!(!app.card_contains(300, 111));
+        assert!(app.card_contains_screen(100, 200));
+        assert!(app.card_contains_screen(399, 311));
+        assert!(!app.card_contains_screen(400, 311));
+
+        // A running animation takes precedence over `card_visible` for the reveal value.
+        let opening = CardAnim::new(0.0, true, now);
+        app.card_anim = Some(opening);
+        let half = now + Duration::from_millis((CARD_OPEN_MS / 2) as u64);
+        assert!((app.card_reveal_at(half) - 0.875).abs() < 1e-4);
+    }
+
+    #[test]
+    fn closing_card_ignores_extra_hide_and_reanchor() {
+        let mut app = App::new(HWND::default(), HWND::default());
+        let now = Instant::now();
+        let old_anchor = CardAnchor {
+            center2: 240,
+            top: 100,
+            bottom: 148,
+        };
+        let closing = CardAnim::new(0.6, false, now);
+        app.card_anim = Some(closing);
+        app.card_visible = false;
+        app.card_key = Some("k".into());
+        app.card_anchor = Some(old_anchor);
+        app.card_scale = 1.5;
+        app.card_size = (450, 168);
+        app.card_pos = (100, 100);
+        app.card_frame = Some(Canvas::new(1, 1));
+        app.card_buttons.push((
+            CardButton::Exit,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        ));
+        app.tray_rect = RECT {
+            left: 900,
+            top: 500,
+            right: 940,
+            bottom: 540,
+        };
+
+        // A second dismiss while the close fade is running must not restart it or clear state.
+        app.hide_card();
+        let anim = app.card_anim.expect("closing animation must stay active");
+        assert_eq!(anim.started, closing.started);
+        assert_eq!(anim.duration, closing.duration);
+        assert_eq!(anim.from, closing.from);
+        assert!(!anim.opening);
+        assert_eq!(app.card_key.as_deref(), Some("k"));
+        assert_eq!(app.card_buttons.len(), 1);
+        assert!(app.card_frame.is_some());
+
+        // Layout changes must not move or rescale a fading card.
+        app.reanchor_card();
+        assert_eq!(app.card_anchor, Some(old_anchor));
+        assert_eq!(app.card_scale, 1.5);
     }
 }

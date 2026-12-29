@@ -1164,8 +1164,10 @@ pub mod ui {
 pub mod window_results {
     //! Process-local results for Win32 window notifications. The message carries only a ticket.
     use std::any::Any;
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -1262,12 +1264,25 @@ pub mod window_results {
             let (_, value) = pending.remove(&ticket)?;
             value.downcast::<T>().ok().map(|value| *value)
         }
+
+        fn pending(&self, target: WindowTarget, ticket: usize) -> bool {
+            self.windows.get(&target.hwnd).is_some_and(|inbox| {
+                inbox.generation == target.generation && inbox.pending.contains_key(&ticket)
+            })
+        }
     }
 
     static INBOXES: Mutex<Inboxes> = Mutex::new(Inboxes::new());
+    /// How long a worker waits before retrying a completion message that Windows refused to post
+    /// (normally because the destination thread's message queue is full).
+    const POST_RETRY_DELAY: Duration = Duration::from_millis(2);
 
     fn lock_inboxes() -> std::sync::MutexGuard<'static, Inboxes> {
-        INBOXES.lock().unwrap_or_else(|e| e.into_inner())
+        lock_inboxes_of(&INBOXES)
+    }
+
+    fn lock_inboxes_of(inboxes: &Mutex<Inboxes>) -> std::sync::MutexGuard<'_, Inboxes> {
+        inboxes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Registers a window before any background work starts.
@@ -1281,29 +1296,85 @@ pub mod window_results {
         drop(inbox);
     }
 
+    /// Posts a worker result, retrying while the destination queue is full instead of dropping
+    /// the ticket. The inbox stays locked across the presence check and each post attempt so
+    /// `close()` cannot race a successful post; the lock is released while waiting between
+    /// retries so shutdown and the UI thread are never blocked. A closed window removes the
+    /// pending ticket under the same lock, which ends the retry loop with the payload already
+    /// discarded.
+    /// Returns true once the ticket was posted, or false when the destination window closed
+    /// before or during the retry loop (the pending payload is removed with the inbox).
+    fn post_to<T: Send + 'static>(
+        target_inboxes: &Mutex<Inboxes>,
+        target: WindowTarget,
+        msg: u32,
+        value: T,
+        mut post: impl FnMut(HWND, u32, usize) -> bool,
+        mut wait: impl FnMut(),
+    ) -> bool {
+        let mut inboxes = lock_inboxes_of(target_inboxes);
+        let ticket = match inboxes.enqueue(target, msg, Box::new(value)) {
+            Ok(ticket) => ticket,
+            Err(value) => {
+                drop(inboxes);
+                drop(value);
+                return false;
+            }
+        };
+        let hwnd = HWND(target.hwnd as *mut _);
+        loop {
+            if !inboxes.pending(target, ticket) {
+                // The window closed while we were waiting; the payload is already gone.
+                return false;
+            }
+            if post(hwnd, msg, ticket) {
+                return true;
+            }
+            drop(inboxes);
+            wait();
+            inboxes = lock_inboxes_of(target_inboxes);
+        }
+    }
+
     impl WindowTarget {
         fn post<T: Send + 'static>(self, msg: u32, value: T) {
-            // Hold the lock until posting either succeeds or the queued value has been removed.
-            let mut inboxes = lock_inboxes();
-            let discarded = match inboxes.enqueue(self, msg, Box::new(value)) {
-                Ok(ticket) => {
-                    let hwnd = HWND(self.hwnd as *mut _);
+            let rejected = Cell::new(0usize);
+            let posted = post_to(
+                &INBOXES,
+                self,
+                msg,
+                value,
+                |hwnd, msg, ticket| {
                     if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(ticket), LPARAM(0)) }.is_ok() {
-                        return;
+                        true
+                    } else {
+                        rejected.set(rejected.get() + 1);
+                        if rejected.get() == 1 {
+                            logging::warn(&format!(
+                                "window result post rejected (msg=0x{msg:X}, hwnd=0x{:X}); retrying until the queue accepts it",
+                                self.hwnd
+                            ));
+                        }
+                        false
                     }
-                    let (_, value) = inboxes
-                        .windows
-                        .get_mut(&self.hwnd)
-                        .unwrap()
-                        .pending
-                        .remove(&ticket)
-                        .unwrap();
-                    value
+                },
+                || std::thread::sleep(POST_RETRY_DELAY),
+            );
+            if rejected.get() > 0 {
+                if posted {
+                    logging::info(&format!(
+                        "window result post succeeded after {} rejection(s) (msg=0x{msg:X}, hwnd=0x{:X})",
+                        rejected.get(),
+                        self.hwnd
+                    ));
+                } else {
+                    logging::info(&format!(
+                        "window result post abandoned after {} rejection(s) (msg=0x{msg:X}, hwnd=0x{:X}); destination closed",
+                        rejected.get(),
+                        self.hwnd
+                    ));
                 }
-                Err(value) => value,
-            };
-            drop(inboxes);
-            drop(discarded);
+            }
         }
     }
 
@@ -1380,6 +1451,67 @@ pub mod window_results {
             assert!(state.enqueue(old_target, DONE, Box::new(20_u32)).is_err());
             assert_eq!(state.take::<u32>(WINDOW, DONE, old_ticket), None);
             assert_eq!(state.take::<u32>(WINDOW, DONE, new_ticket), Some(19));
+        }
+
+        #[test]
+        fn failed_posts_retry_until_the_window_queue_accepts_the_ticket() {
+            let mut initial = Inboxes::new();
+            initial.open(WINDOW);
+            let target = initial.target(WINDOW).unwrap();
+            let inboxes = Mutex::new(initial);
+            let attempts = Cell::new(0);
+            let waits = Cell::new(0);
+            let ticket = Cell::new(0);
+
+            assert!(post_to(
+                &inboxes,
+                target,
+                DONE,
+                17_u32,
+                |_hwnd, msg, posted_ticket| {
+                    assert_eq!(msg, DONE);
+                    attempts.set(attempts.get() + 1);
+                    ticket.set(posted_ticket);
+                    attempts.get() >= 3
+                },
+                || waits.set(waits.get() + 1),
+            ));
+
+            assert_eq!(attempts.get(), 3);
+            assert_eq!(waits.get(), 2);
+            let mut state = inboxes.into_inner().unwrap();
+            assert_eq!(state.take::<u32>(WINDOW, DONE, ticket.get()), Some(17));
+            assert_eq!(state.take::<u32>(WINDOW, DONE, ticket.get()), None);
+        }
+
+        #[test]
+        fn closing_the_window_during_a_retry_stops_delivery_and_discards_the_payload() {
+            let mut initial = Inboxes::new();
+            initial.open(WINDOW);
+            let target = initial.target(WINDOW).unwrap();
+            let inboxes = Mutex::new(initial);
+            let attempts = Cell::new(0);
+            let waits = Cell::new(0);
+
+            assert!(!post_to(
+                &inboxes,
+                target,
+                DONE,
+                17_u32,
+                |_hwnd, _msg, _ticket| {
+                    attempts.set(attempts.get() + 1);
+                    false
+                },
+                || {
+                    waits.set(waits.get() + 1);
+                    let _ = lock_inboxes_of(&inboxes).close(WINDOW);
+                },
+            ));
+
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(waits.get(), 1);
+            let state = inboxes.into_inner().unwrap();
+            assert!(state.windows.is_empty());
         }
     }
 }
